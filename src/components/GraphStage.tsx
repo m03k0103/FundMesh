@@ -128,13 +128,19 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           }
         }
 
-        const activeId = hoverNodeRef.current || selId;
-        if (activeId && graph.hasNode(activeId)) {
-          if (node === activeId) {
+        const focusId = selId || hoverNodeRef.current;
+        const isHovered = node === hoverNodeRef.current;
+        if (focusId && graph.hasNode(focusId)) {
+          if (node === focusId) {
             res.highlighted = true;
             res.forceLabel = true;
             res.zIndex = 10;
-          } else if (graph.areNeighbors(activeId, node)) {
+          } else if (isHovered) {
+            // Keep selected highlight intact while showing label pill on hovered node
+            res.highlighted = true;
+            res.forceLabel = true;
+            res.zIndex = 12;
+          } else if (graph.areNeighbors(focusId, node)) {
             res.zIndex = 5;
           } else {
             res.color = t === 'dark' ? 'rgba(51, 65, 85, 0.22)' : 'rgba(203, 213, 225, 0.32)';
@@ -170,15 +176,15 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           res.size = getEdgeSize(raw.amount, raw.edge_type);
         }
 
-        const activeId = hoverNodeRef.current || selId;
+        const focusId = selId || hoverNodeRef.current;
         if (selEdge && edge === selEdge) {
           res.size = Math.max((res.size as number) || 2, 3.8);
           res.zIndex = 10;
           return res;
         }
-        if (activeId && graph.hasNode(activeId)) {
+        if (focusId && graph.hasNode(focusId)) {
           const [src, tgt] = graph.extremities(edge);
-          if (src === activeId || tgt === activeId) {
+          if (src === focusId || tgt === focusId) {
             res.zIndex = 8;
             res.size = Math.max((res.size as number) || 1.5, 2.2);
           } else {
