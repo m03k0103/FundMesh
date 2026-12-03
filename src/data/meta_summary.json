@@ -1,0 +1,22 @@
+{
+  "years": [
+    {
+      "fiscal_year": "R7",
+      "label": "令和7年",
+      "org_count": 731,
+      "node_count": 11057,
+      "edge_count": 11277,
+      "total_income": 9995456878,
+      "total_expense": 50825551928
+    },
+    {
+      "fiscal_year": "R6",
+      "label": "令和6年",
+      "org_count": 426,
+      "node_count": 6775,
+      "edge_count": 6863,
+      "total_income": 7042543455,
+      "total_expense": 6932237247
+    }
+  ]
+}

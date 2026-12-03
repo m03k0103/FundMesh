@@ -1,0 +1,260 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Search, Sun, Moon, Network, ExternalLink, X } from 'lucide-react';
+import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
+import { searchNodes } from '../lib/api';
+import { formatYenCompact, getNodeTypeLabel } from '../lib/format';
+
+interface HeaderBarProps {
+  years: MetaYear[];
+  parties: Array<{ party_name: string; color: string; node_count: number }>;
+  filters: FilterState;
+  theme: ThemeMode;
+  loadedStats: { nodes: number; edges: number; stage: string; isLoading: boolean };
+  onChangeFilters: (patch: Partial<FilterState>) => void;
+  onToggleTheme: () => void;
+  onSelectSearchResult: (node: GraphNodeRow) => void;
+}
+
+export const HeaderBar: React.FC<HeaderBarProps> = ({
+  years,
+  parties,
+  filters,
+  theme,
+  loadedStats,
+  onChangeFilters,
+  onToggleTheme,
+  onSelectSearchResult,
+}) => {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<GraphNodeRow[]>([]);
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!query.trim()) {
+      setResults([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const hits = await searchNodes(filters.fiscalYear, query, 15);
+        setResults(hits);
+        setOpen(true);
+      } catch {
+        setResults([]);
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query, filters.fiscalYear]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  return (
+    <header className="fixed top-3 left-3 right-3 z-30 glass-panel rounded-2xl px-4 py-2.5 shadow-xl flex flex-wrap items-center gap-3 justify-between">
+      {/* Brand + Giin link */}
+      <div className="flex items-center gap-2.5">
+        <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow">
+          <Network className="w-4 h-4" />
+        </div>
+        <div>
+          <div className="font-bold text-sm leading-tight tracking-tight flex items-center gap-2">
+            <span>FundMesh</span>
+            <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-400">
+              政治資金フロー
+            </span>
+          </div>
+          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+            {loadedStats.isLoading
+              ? `段階読込中 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`
+              : `読込済: ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`}
+          </div>
+        </div>
+      </div>
+
+      {/* Search Box */}
+      <div ref={boxRef} className="relative flex-1 min-w-[210px] max-w-[340px]">
+        <div className="relative flex items-center">
+          <Search className="w-4 h-4 absolute left-2.5 opacity-60 pointer-events-none" />
+          <input
+            id="fundmesh-search"
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onFocus={() => results.length > 0 && setOpen(true)}
+            placeholder="政党・議員・政治団体・法人を検索..."
+            className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border outline-none focus:ring-2 focus:ring-blue-500/40"
+            style={{
+              backgroundColor: 'var(--bg-subtle)',
+              borderColor: 'var(--border-color)',
+              color: 'var(--text-primary)',
+            }}
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setResults([]);
+                setOpen(false);
+              }}
+              className="absolute right-2 opacity-60 hover:opacity-100 cursor-pointer"
+              aria-label="検索クリア"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {open && results.length > 0 && (
+          <div
+            className="absolute left-0 right-0 mt-1.5 rounded-xl border shadow-2xl max-h-72 overflow-y-auto z-50"
+            style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
+          >
+            {results.map((node) => (
+              <button
+                key={node.node_id}
+                type="button"
+                onClick={() => {
+                  onSelectSearchResult(node);
+                  setOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 text-xs hover:bg-blue-500/10 flex items-center justify-between gap-2 border-b last:border-b-0 cursor-pointer"
+                style={{ borderColor: 'var(--border-color)' }}
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold truncate flex items-center gap-1.5">
+                    <span
+                      className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: node.color }}
+                    />
+                    <span className="truncate">{node.label}</span>
+                  </div>
+                  <div className="text-[10px] opacity-70">
+                    {getNodeTypeLabel(node.node_type)}
+                    {node.party_name ? ` / ${node.party_name}` : ''}
+                    {node.prefecture ? ` / ${node.prefecture}` : ''}
+                  </div>
+                </div>
+                <span className="text-[11px] font-mono shrink-0 opacity-80">
+                  {formatYenCompact(node.total_volume)}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Filters & Controls */}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <select
+          id="filter-year"
+          value={filters.fiscalYear}
+          onChange={(e) => onChangeFilters({ fiscalYear: e.target.value })}
+          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+          aria-label="対象年度"
+        >
+          {years.map((y) => (
+            <option key={y.fiscal_year} value={y.fiscal_year}>
+              {y.label} ({y.org_count}団体)
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="filter-party"
+          value={filters.party}
+          onChange={(e) => onChangeFilters({ party: e.target.value })}
+          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+          aria-label="政党フィルタ"
+        >
+          <option value="all">全政党</option>
+          {parties.map((p) => (
+            <option key={p.party_name} value={p.party_name}>
+              {p.party_name} ({p.node_count})
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="filter-flow"
+          value={filters.flowFilter}
+          onChange={(e) => onChangeFilters({ flowFilter: e.target.value as FilterState['flowFilter'] })}
+          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+          aria-label="収支フィルタ"
+        >
+          <option value="all">収入・支出 すべて</option>
+          <option value="income">収入のみ</option>
+          <option value="expense">支出のみ</option>
+        </select>
+
+        <select
+          id="filter-min-amount"
+          value={String(filters.minAmount)}
+          onChange={(e) => onChangeFilters({ minAmount: Number(e.target.value) })}
+          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+          aria-label="金額下限"
+        >
+          <option value="0">金額下限なし</option>
+          <option value="100000">10万円以上</option>
+          <option value="500000">50万円以上</option>
+          <option value="1000000">100万円以上</option>
+          <option value="5000000">500万円以上</option>
+        </select>
+
+        <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none" style={{ borderColor: 'var(--border-color)' }}>
+          <input
+            type="checkbox"
+            checked={filters.showIndividuals}
+            onChange={(e) => onChangeFilters({ showIndividuals: e.target.checked })}
+          />
+          <span>個人</span>
+        </label>
+
+        <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none" style={{ borderColor: 'var(--border-color)' }}>
+          <input
+            type="checkbox"
+            checked={filters.showOthers}
+            onChange={(e) => onChangeFilters({ showOthers: e.target.checked })}
+          />
+          <span>その他収支</span>
+        </label>
+
+        <a
+          href="https://m03k0103.github.io/Giin/"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border hover:opacity-80 transition-opacity"
+          style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+          title="国会議員ダッシュボード (Giin) を開く"
+        >
+          <span>Giin</span>
+          <ExternalLink className="w-3 h-3" />
+        </a>
+
+        <button
+          id="theme-toggle"
+          type="button"
+          onClick={onToggleTheme}
+          title="テーマ切替"
+          aria-label="テーマ切替"
+          className="p-1.5 rounded-lg border hover:bg-slate-500/20 transition-colors cursor-pointer"
+          style={{ borderColor: 'var(--border-color)' }}
+        >
+          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+      </div>
+    </header>
+  );
+};

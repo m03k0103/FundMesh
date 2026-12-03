@@ -1,0 +1,298 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DirectedGraph } from 'graphology';
+import type { FilterState, GraphEdgeRow, GraphNodeRow, MetaYear, ThemeMode } from './types/graph';
+import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors } from './lib/api';
+import { getEdgeColor, getEdgeSize } from './lib/format';
+import { HeaderBar } from './components/HeaderBar';
+import { GraphStage } from './components/GraphStage';
+import { DetailPopup } from './components/DetailPopup';
+
+const INITIAL_FILTERS: FilterState = {
+  fiscalYear: 'R7',
+  party: 'all',
+  minAmount: 0,
+  showIndividuals: true,
+  showOthers: true,
+  showAffiliations: true,
+  flowFilter: 'all',
+};
+
+export const App: React.FC = () => {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('fundmesh_theme');
+      if (saved === 'light' || saved === 'dark') return saved;
+    }
+    return 'dark';
+  });
+
+  const [years, setYears] = useState<MetaYear[]>([]);
+  const [parties, setParties] = useState<Array<{ party_name: string; color: string; node_count: number }>>([]);
+  const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
+
+  const graphRef = useRef<DirectedGraph>(new DirectedGraph());
+  const pendingEdgesRef = useRef<GraphEdgeRow[]>([]);
+  const [graphRevision, setGraphRevision] = useState(0);
+  const [loadedStats, setLoadedStats] = useState({ nodes: 0, edges: 0, stage: 'Tier 1', isLoading: true });
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [focusTrigger, setFocusTrigger] = useState(0);
+
+  const [neighborEdges, setNeighborEdges] = useState<GraphEdgeRow[]>([]);
+  const [isLoadingNeighbors, setIsLoadingNeighbors] = useState(false);
+
+  // Sync theme attribute on documentElement
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    window.localStorage.setItem('fundmesh_theme', theme);
+  }, [theme]);
+
+  // Helper: merge nodes & edges into Graphology DirectedGraph safely
+  const mergeIntoGraph = useCallback(
+    (nodes: GraphNodeRow[], edges: GraphEdgeRow[], currentTheme: ThemeMode) => {
+      const g = graphRef.current;
+      for (const n of nodes) {
+        if (!g.hasNode(n.node_id)) {
+          g.addNode(n.node_id, {
+            label: n.label,
+            x: n.x,
+            y: n.y,
+            size: n.size,
+            color: n.color,
+            raw: n,
+          });
+        }
+      }
+
+      const allEdges = [...pendingEdgesRef.current, ...edges];
+      const stillPending: GraphEdgeRow[] = [];
+      for (const e of allEdges) {
+        if (g.hasEdge(e.edge_id)) continue;
+        if (g.hasNode(e.source_id) && g.hasNode(e.target_id)) {
+          g.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {
+            size: getEdgeSize(e.amount, e.edge_type),
+            color: getEdgeColor(e.edge_type, currentTheme),
+            type: e.edge_type === 'affiliation' ? 'line' : 'arrow',
+            raw: e,
+          });
+        } else {
+          stillPending.push(e);
+        }
+      }
+      pendingEdgesRef.current = stillPending;
+      setGraphRevision((r) => r + 1);
+      setLoadedStats((prev) => ({
+        ...prev,
+        nodes: g.order,
+        edges: g.size,
+      }));
+    },
+    []
+  );
+
+  // Load /api/meta once
+  useEffect(() => {
+    fetchMeta()
+      .then((meta) => {
+        setYears(meta.years);
+        setParties(meta.parties);
+        if (meta.years.length > 0 && !meta.years.some((y) => y.fiscal_year === filters.fiscalYear)) {
+          setFilters((f) => ({ ...f, fiscalYear: meta.years[0].fiscal_year }));
+        }
+      })
+      .catch((err) => {
+        setLoadError(err instanceof Error ? err.message : 'メタデータ取得に失敗しました');
+      });
+  }, []);
+
+  // Progressive LOD loader: Tier 1 (overview) -> Tier 2 -> Tier 3 automatically
+  useEffect(() => {
+    const controller = new AbortController();
+    const g = graphRef.current;
+    g.clear();
+    pendingEdgesRef.current = [];
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setGraphRevision((r) => r + 1);
+    setLoadError(null);
+    setLoadedStats({ nodes: 0, edges: 0, stage: '全体俯瞰 (Tier 1)', isLoading: true });
+
+    const runProgressiveLoad = async () => {
+      const tiers = [
+        { lod: 1, name: '全体俯瞰 (Tier 1)' },
+        { lod: 2, name: '中詳細 (Tier 2)' },
+        { lod: 3, name: '全詳細 (Tier 3)' },
+      ];
+      try {
+        for (const t of tiers) {
+          if (controller.signal.aborted) return;
+          setLoadedStats((prev) => ({ ...prev, stage: t.name, isLoading: true }));
+          let offset = 0;
+          while (!controller.signal.aborted) {
+            const chunk = await fetchGraphChunk(filters.fiscalYear, t.lod, offset, 3000, controller.signal);
+            if (controller.signal.aborted) return;
+            mergeIntoGraph(chunk.nodes, chunk.edges, theme);
+            if (!chunk.has_more_nodes && !chunk.has_more_edges) break;
+            offset = chunk.next_offset;
+            // Yield a frame so UI stays 60fps responsive during progressive streaming
+            await new Promise((r) => window.setTimeout(r, 30));
+          }
+        }
+        if (!controller.signal.aborted) {
+          setLoadedStats((prev) => ({ ...prev, isLoading: false, stage: '完了' }));
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setLoadError(err instanceof Error ? err.message : 'グラフデータの読み込みに失敗しました');
+          setLoadedStats((prev) => ({ ...prev, isLoading: false }));
+        }
+      }
+    };
+
+    runProgressiveLoad();
+    return () => controller.abort();
+  }, [filters.fiscalYear, mergeIntoGraph]);
+
+  // Fetch 1-hop neighbors from D1 when a node is selected
+  useEffect(() => {
+    if (!selectedNodeId) {
+      setNeighborEdges([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingNeighbors(true);
+    fetchNodeNeighbors(filters.fiscalYear, selectedNodeId)
+      .then((res) => {
+        if (cancelled) return;
+        const nodesToMerge = res.node ? [res.node, ...res.neighbors] : res.neighbors;
+        mergeIntoGraph(nodesToMerge, res.edges, theme);
+        setNeighborEdges(res.edges);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingNeighbors(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedNodeId, filters.fiscalYear, mergeIntoGraph]);
+
+  const handleSelectSearchResult = useCallback(
+    (node: GraphNodeRow) => {
+      mergeIntoGraph([node], [], theme);
+      setSelectedEdgeId(null);
+      setSelectedNodeId(node.node_id);
+      setFocusNodeId(node.node_id);
+      setFocusTrigger((t) => t + 1);
+    },
+    [mergeIntoGraph, theme]
+  );
+
+  const handleFocusNode = useCallback((nodeId: string) => {
+    setSelectedEdgeId(null);
+    setSelectedNodeId(nodeId);
+    setFocusNodeId(nodeId);
+    setFocusTrigger((t) => t + 1);
+  }, []);
+
+  const selectedNode: GraphNodeRow | null = useMemo(() => {
+    if (!selectedNodeId || !graphRef.current.hasNode(selectedNodeId)) return null;
+    return (graphRef.current.getNodeAttribute(selectedNodeId, 'raw') as GraphNodeRow) || null;
+  }, [selectedNodeId, graphRevision]);
+
+  const selectedEdge: GraphEdgeRow | null = useMemo(() => {
+    if (!selectedEdgeId || !graphRef.current.hasEdge(selectedEdgeId)) return null;
+    return (graphRef.current.getEdgeAttribute(selectedEdgeId, 'raw') as GraphEdgeRow) || null;
+  }, [selectedEdgeId, graphRevision]);
+
+  const neighborNodesMap = useMemo(() => {
+    const map = new Map<string, GraphNodeRow>();
+    const g = graphRef.current;
+    g.forEachNode((id, attr) => {
+      if (attr.raw) map.set(id, attr.raw as GraphNodeRow);
+    });
+    return map;
+  }, [graphRevision]);
+
+  return (
+    <div className="w-screen h-screen relative overflow-hidden">
+      <HeaderBar
+        years={years}
+        parties={parties}
+        filters={filters}
+        theme={theme}
+        loadedStats={loadedStats}
+        onChangeFilters={(patch) => {
+          if (patch.fiscalYear && patch.fiscalYear !== filters.fiscalYear) {
+            setSelectedNodeId(null);
+            setSelectedEdgeId(null);
+          }
+          setFilters((f) => ({ ...f, ...patch }));
+        }}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onSelectSearchResult={handleSelectSearchResult}
+      />
+
+      {loadError && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-rose-600 text-white text-xs shadow-lg">
+          {loadError}
+        </div>
+      )}
+
+      <GraphStage
+        graph={graphRef.current}
+        graphRevision={graphRevision}
+        theme={theme}
+        filters={filters}
+        selectedNodeId={selectedNodeId}
+        selectedEdgeId={selectedEdgeId}
+        focusNodeId={focusNodeId}
+        focusTrigger={focusTrigger}
+        onSelectNode={setSelectedNodeId}
+        onSelectEdge={setSelectedEdgeId}
+      />
+
+      <DetailPopup
+        selectedNode={selectedNode}
+        selectedEdge={selectedEdge}
+        neighborNodes={neighborNodesMap}
+        neighborEdges={neighborEdges}
+        isLoadingNeighbors={isLoadingNeighbors}
+        onClose={() => {
+          setSelectedNodeId(null);
+          setSelectedEdgeId(null);
+        }}
+        onFocusNode={handleFocusNode}
+      />
+
+      {/* Bottom-left Legend */}
+      <div className="fixed bottom-5 left-5 z-20 glass-panel rounded-xl px-3.5 py-2.5 text-[11px] shadow-lg flex flex-wrap items-center gap-x-4 gap-y-1.5 max-w-[75vw]">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
+          <span>収入（IN →）</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--expense-color)' }} />
+          <span>支出（OUT →）</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-500" />
+          <span>法人</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full inline-block bg-violet-500" />
+          <span>外部政治団体</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-2.5 h-2.5 rounded-full inline-block bg-slate-400" />
+          <span>個人</span>
+        </span>
+        <span className="opacity-70">※ 政党・議員・関係団体は公式政党カラー</span>
+      </div>
+    </div>
+  );
+};
+
+export default App;
