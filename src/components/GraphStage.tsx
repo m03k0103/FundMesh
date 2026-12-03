@@ -1,6 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import { DirectedGraph } from 'graphology';
 import Sigma from 'sigma';
+import type { Settings } from 'sigma/settings';
+import type { NodeDisplayData, PartialButFor } from 'sigma/types';
 import { ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
 import type { FilterState, GraphEdgeRow, GraphNodeRow, ThemeMode } from '../types/graph';
 import { getEdgeColor, getEdgeSize } from '../lib/format';
@@ -56,6 +58,49 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       labelFont: 'Inter, Noto Sans JP, sans-serif',
       labelSize: 12,
       labelColor: { color: theme === 'dark' ? '#f8fafc' : '#0f172a' },
+      defaultDrawNodeHover: (
+        context: CanvasRenderingContext2D,
+        data: PartialButFor<NodeDisplayData, 'x' | 'y' | 'size' | 'label' | 'color'>,
+        settings: Settings
+      ) => {
+        const isDark = stateRef.current.theme === 'dark';
+        const size = settings.labelSize;
+        const font = settings.labelFont;
+        const weight = settings.labelWeight;
+
+        context.save();
+        // Crisp highlight ring around the active node
+        context.beginPath();
+        context.arc(data.x, data.y, data.size + 3, 0, Math.PI * 2);
+        context.strokeStyle = isDark ? 'rgba(248, 250, 252, 0.9)' : 'rgba(15, 23, 42, 0.85)';
+        context.lineWidth = 2.5;
+        context.stroke();
+
+        // Theme-aware rounded pill for the node label (avoids Sigma's hardcoded #FFF bar)
+        if (data.label) {
+          context.font = `${weight} ${size}px ${font}`;
+          const textWidth = context.measureText(data.label).width;
+          const padX = 8;
+          const boxHeight = size + 10;
+          const boxWidth = textWidth + padX * 2;
+          const boxX = data.x + data.size + 6;
+          const boxY = data.y - boxHeight / 2;
+          const radius = 6;
+
+          context.beginPath();
+          context.roundRect(boxX, boxY, boxWidth, boxHeight, radius);
+          context.fillStyle = isDark ? 'rgba(15, 23, 42, 0.92)' : 'rgba(255, 255, 255, 0.96)';
+          context.fill();
+          context.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(15, 23, 42, 0.16)';
+          context.lineWidth = 1;
+          context.stroke();
+
+          context.fillStyle = isDark ? '#f8fafc' : '#0f172a';
+          context.textBaseline = 'middle';
+          context.fillText(data.label, boxX + padX, data.y);
+        }
+        context.restore();
+      },
       zIndex: true,
       minCameraRatio: 0.04,
       maxCameraRatio: 6,
