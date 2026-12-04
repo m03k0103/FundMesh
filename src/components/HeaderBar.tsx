@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Search, Sun, Moon, Network, ExternalLink, X } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
 import { searchNodes } from '../lib/api';
-import { formatYenCompact, getNodeTypeLabel } from '../lib/format';
+import { formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 
 interface HeaderBarProps {
   years: MetaYear[];
@@ -10,6 +10,8 @@ interface HeaderBarProps {
   filters: FilterState;
   theme: ThemeMode;
   loadedStats: { nodes: number; edges: number; stage: string; isLoading: boolean };
+  tier3Status: 'idle' | 'loading' | 'loaded';
+  onLoadTier3: () => void;
   onChangeFilters: (patch: Partial<FilterState>) => void;
   onToggleTheme: () => void;
   onSelectSearchResult: (node: GraphNodeRow) => void;
@@ -21,6 +23,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   filters,
   theme,
   loadedStats,
+  tier3Status,
+  onLoadTier3,
   onChangeFilters,
   onToggleTheme,
   onSelectSearchResult,
@@ -73,8 +77,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           </div>
           <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
             {loadedStats.isLoading
-              ? `段階読込中 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`
-              : `読込済: ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`}
+              ? `読込中 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`
+              : `読込済 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`}
           </div>
         </div>
       </div>
@@ -139,7 +143,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                   </div>
                   <div className="text-[10px] opacity-70">
                     {getNodeTypeLabel(node.node_type)}
-                    {node.party_name ? ` / ${node.party_name}` : ''}
+                    {node.party_name && node.node_type !== 'party' ? ` / ${getPartyFormalName(node.party_name)}` : ''}
                     {node.prefecture ? ` / ${node.prefecture}` : ''}
                   </div>
                 </div>
@@ -198,6 +202,25 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <option value="expense">支出のみ</option>
         </select>
 
+        {filters.flowFilter !== 'income' && (
+          <select
+            id="filter-expense-category"
+            value={filters.expenseCategoryFilter}
+            onChange={(e) =>
+              onChangeFilters({ expenseCategoryFilter: e.target.value as FilterState['expenseCategoryFilter'] })
+            }
+            className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+            aria-label="支出区分フィルタ"
+          >
+            <option value="all">支出区分: すべて</option>
+            <option value="donation">寄附・交付金</option>
+            <option value="political">政治活動費</option>
+            <option value="operating">経常経費</option>
+            <option value="other">その他の支出</option>
+          </select>
+        )}
+
         <select
           id="filter-min-amount"
           value={String(filters.minAmount)}
@@ -230,6 +253,22 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           />
           <span>その他収支</span>
         </label>
+
+        <button
+          id="load-tier3-btn"
+          type="button"
+          onClick={onLoadTier3}
+          disabled={tier3Status !== 'idle' || loadedStats.isLoading}
+          className="px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed hover:bg-blue-500/15"
+          style={{ borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+          title="小口・個人ノードを含む全詳細 (Tier 3) を読み込みます"
+        >
+          {tier3Status === 'loading'
+            ? '詳細読込中...'
+            : tier3Status === 'loaded'
+              ? '全詳細済'
+              : '全詳細読込 (Tier 3)'}
+        </button>
 
         <a
           href="https://m03k0103.github.io/Giin/"

@@ -44,6 +44,8 @@ export const App: React.FC = () => {
 
   const [neighborEdges, setNeighborEdges] = useState<GraphEdgeRow[]>([]);
   const [isLoadingNeighbors, setIsLoadingNeighbors] = useState(false);
+  const [tier3Status, setTier3Status] = useState<'idle' | 'loading' | 'loaded'>('idle');
+  const tier3ControllerRef = useRef<AbortController | null>(null);
 
   // Sync theme attribute on documentElement
   useEffect(() => {
@@ -111,9 +113,13 @@ export const App: React.FC = () => {
       });
   }, []);
 
-  // Progressive LOD loader: Tier 1 (overview) -> Tier 2 -> Tier 3 automatically
+  // Progressive LOD loader: stop auto-load at Tier 1 -> Tier 2; Tier 3 loads on demand
   useEffect(() => {
     const controller = new AbortController();
+    tier3ControllerRef.current?.abort();
+    tier3ControllerRef.current = null;
+    setTier3Status('idle');
+
     const g = graphRef.current;
     g.clear();
     pendingEdgesRef.current = [];
@@ -127,7 +133,6 @@ export const App: React.FC = () => {
       const tiers = [
         { lod: 1, name: '全体俯瞰 (Tier 1)' },
         { lod: 2, name: '中詳細 (Tier 2)' },
-        { lod: 3, name: '全詳細 (Tier 3)' },
       ];
       try {
         for (const t of tiers) {
@@ -145,7 +150,7 @@ export const App: React.FC = () => {
           }
         }
         if (!controller.signal.aborted) {
-          setLoadedStats((prev) => ({ ...prev, isLoading: false, stage: '完了' }));
+          setLoadedStats((prev) => ({ ...prev, isLoading: false, stage: 'Tier 1〜2' }));
         }
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -156,8 +161,42 @@ export const App: React.FC = () => {
     };
 
     runProgressiveLoad();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      tier3ControllerRef.current?.abort();
+    };
   }, [filters.fiscalYear, mergeIntoGraph]);
+
+  const handleLoadTier3 = useCallback(async () => {
+    if (tier3Status !== 'idle') return;
+    const controller = new AbortController();
+    tier3ControllerRef.current = controller;
+    setTier3Status('loading');
+    setLoadedStats((prev) => ({ ...prev, stage: '全詳細 (Tier 3)', isLoading: true }));
+    setLoadError(null);
+
+    try {
+      let offset = 0;
+      while (!controller.signal.aborted) {
+        const chunk = await fetchGraphChunk(filters.fiscalYear, 3, offset, 3000, controller.signal);
+        if (controller.signal.aborted) return;
+        mergeIntoGraph(chunk.nodes, chunk.edges, theme);
+        if (!chunk.has_more_nodes && !chunk.has_more_edges) break;
+        offset = chunk.next_offset;
+        await new Promise((r) => window.setTimeout(r, 30));
+      }
+      if (!controller.signal.aborted) {
+        setTier3Status('loaded');
+        setLoadedStats((prev) => ({ ...prev, isLoading: false, stage: '全詳細 (Tier 1〜3)' }));
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setLoadError(err instanceof Error ? err.message : '全詳細データの読み込みに失敗しました');
+        setTier3Status('idle');
+        setLoadedStats((prev) => ({ ...prev, isLoading: false }));
+      }
+    }
+  }, [filters.fiscalYear, mergeIntoGraph, tier3Status, theme]);
 
   // Fetch 1-hop neighbors from D1 when a node is selected
   useEffect(() => {
@@ -224,6 +263,8 @@ export const App: React.FC = () => {
         filters={filters}
         theme={theme}
         loadedStats={loadedStats}
+        tier3Status={tier3Status}
+        onLoadTier3={handleLoadTier3}
         onChangeFilters={(patch) => {
           if (patch.fiscalYear && patch.fiscalYear !== filters.fiscalYear) {
             setSelectedNodeId(null);
@@ -289,7 +330,7 @@ export const App: React.FC = () => {
           <span className="opacity-70">※ 左列:資金提供 / 中央:政党・議員・政治団体 / 右列:支出先</span>
         </div>
         <div className="text-[10px] opacity-75 leading-relaxed border-t pt-1" style={{ borderColor: 'var(--border-color)' }}>
-          出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 年間寄附合計100万円未満の個人は「個人（都道府県・職業）」として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
+          出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 公開版では個人は「個人（都道府県・職業）」等として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
         </div>
       </div>
     </div>
