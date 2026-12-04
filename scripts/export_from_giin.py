@@ -19,39 +19,29 @@ from collections import defaultdict
 from typing import Any, Dict, List, Tuple
 
 DEFAULT_GIIN_PUBLIC_DB = r'D:\dev\Giin\data\political_funds_public.db'
+DEFAULT_GIIN_PALETTE_JS = r'D:\dev\Giin\party_colors.js'
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
 
-PARTY_COLORS: Dict[str, str] = {
-    '自民': '#3CA324',
-    '自由民主党': '#3CA324',
-    '維新': '#6FBA2C',
-    '日本維新の会': '#6FBA2C',
-    '国民': '#F8BC00',
-    '国民民主党': '#F8BC00',
-    '公明': '#F55881',
-    '公明党': '#F55881',
-    '立憲': '#004098',
-    '立憲民主党': '#004098',
-    '参政': '#D85D0F',
-    '参政党': '#D85D0F',
-    '民主改革の会': '#1FACE0',
-    'みらい': '#66FFCC',
-    'チームみらい': '#66FFCC',
-    '共産': '#DB001C',
-    '日本共産党': '#DB001C',
-    'いのち': '#E4027E',
-    'いのちの党': '#E4027E',
-    'れいわ': '#E4027E',
-    '社民': '#01A8EC',
-    '社会民主党': '#01A8EC',
-    '保守': '#0A82DC',
-    '日本保守党': '#0A82DC',
-    '中道': '#0073BD',
-    '中道改革連合': '#0073BD',
-    '沖縄': '#0284C7',
-    '無所属': '#64748B',
-}
+
+def load_giin_party_colors(palette_path: str = DEFAULT_GIIN_PALETTE_JS) -> Dict[str, str]:
+    """Giin の party_colors.js（唯一のカラーパレット定義）から政党色を引き継ぐ。"""
+    if not palette_path or not os.path.exists(palette_path):
+        return {}
+    try:
+        with open(palette_path, 'r', encoding='utf-8') as f:
+            raw = f.read()
+        m = re.search(r'window\.PARTY_COLOR_MAP\s*=\s*(\{.*?\})\s*;', raw, re.DOTALL)
+        if m:
+            data = json.loads(m.group(1))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+PARTY_COLORS: Dict[str, str] = load_giin_party_colors()
 
 FY_LABELS = {'R7': '令和7年', 'R6': '令和6年'}
 
@@ -105,23 +95,40 @@ def _sql_str(val: Any) -> str:
     return f"'{s}'"
 
 
-def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+def build_graph_for_year(
+    conn: sqlite3.Connection,
+    fy: str,
+    anonymize_individuals: bool = True,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
     conn.row_factory = sqlite3.Row
 
-    # Load formal party names from parties table (fallback to PARTY_FORMAL_NAMES)
+    # Load formal party names and colors from parties table (fallback to PARTY_FORMAL_NAMES / PARTY_COLORS)
     formal_party_map = dict(PARTY_FORMAL_NAMES)
+    party_color_map = dict(PARTY_COLORS)
     try:
-        for pr in conn.execute('SELECT party_name, party_full_name FROM parties').fetchall():
+        cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
+        has_color = 'color_hex' in cols
+        select_cols = 'party_name, party_full_name, color_hex' if has_color else 'party_name, party_full_name'
+        for pr in conn.execute(f'SELECT {select_cols} FROM parties').fetchall():
             short = (pr['party_name'] or '').strip()
             full = (pr['party_full_name'] or '').strip()
             if short and full:
                 formal_party_map[short] = full
+            if has_color:
+                c_hex = (pr['color_hex'] or '').strip()
+                if short and c_hex:
+                    party_color_map[short] = c_hex
+                    if full:
+                        party_color_map[full] = c_hex
     except sqlite3.OperationalError:
         pass
 
     def get_party_formal(short_name: str) -> str:
         s = (short_name or '').strip()
         return formal_party_map.get(s, s or '無所属')
+
+    def get_party_color(short_name: str) -> str:
+        return party_color_map.get((short_name or '').strip(), '#64748B')
 
     # Build canonical_org_id map to merge split-PDF organizations (e.g. '自由民主党本部（１／１１）...')
     split_groups: Dict[Tuple[str, str], List[int]] = defaultdict(list)
@@ -165,8 +172,9 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
     inc_rows = conn.execute(
         '''SELECT r.org_id, i.donor_id, i.donor_type, i.payer_name,
                   COALESCE(d.donor_key, '') AS donor_key,
-                  COALESCE(i.payer_prefecture, '不明') AS pref,
-                  COALESCE(i.occupation_category, 'その他・不明') AS occ,
+                  COALESCE(NULLIF(i.payer_prefecture, ''), '不明') AS pref,
+                  COALESCE(NULLIF(i.occupation_category, ''), 'その他・不明') AS occ,
+                  COALESCE(NULLIF(d.occupation_raw, ''), NULLIF(i.payer_occupation, ''), NULLIF(i.occupation_category, ''), '職業未記載') AS occ_raw,
                   COALESCE(NULLIF(i.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), i.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
                   SUM(i.amount) AS amt, COUNT(*) AS cnt
@@ -180,8 +188,9 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
 
     exp_rows = conn.execute(
         '''SELECT r.org_id, e.recipient_type, e.recipient_org_id, e.payee_name,
-                  COALESCE(e.payee_prefecture, '不明') AS pref,
-                  COALESCE(e.category, '') AS cat,
+                  COALESCE(NULLIF(e.payee_prefecture, ''), '不明') AS pref,
+                  COALESCE(NULLIF(e.expense_group, ''), '') AS exp_group,
+                  COALESCE(NULLIF(e.category, ''), '') AS cat,
                   e.is_other_aggregate,
                   COALESCE(NULLIF(e.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), e.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
@@ -189,7 +198,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
            FROM expense_details e
            JOIN reports r ON r.report_id = e.report_id
            WHERE r.fiscal_year = ? AND e.amount > 0
-           GROUP BY r.org_id, e.recipient_type, COALESCE(e.recipient_org_id, -1), e.payee_name, e.is_other_aggregate''',
+           GROUP BY r.org_id, e.recipient_type, COALESCE(e.recipient_org_id, -1), e.payee_name, e.is_other_aggregate, COALESCE(NULLIF(e.expense_group, ''), ''), COALESCE(NULLIF(e.category, ''), '')''',
         (fy,),
     ).fetchall()
 
@@ -327,7 +336,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
     def add_edge(src: str, tgt: str, etype: str, amount: int, tx_count: int, lod_tier: int, category: str = '', src_pdf: str = '', src_pdf_url: str = ''):
         if src == tgt:
             return
-        eid = f'{etype}:{src}->{tgt}'
+        eid = f'{etype}:{category}:{src}->{tgt}' if (etype == 'expense' and category) else f'{etype}:{src}->{tgt}'
         if eid in edges:
             edges[eid]['amount'] += amount
             edges[eid]['tx_count'] += tx_count
@@ -365,7 +374,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             node_type='organization',
             label=om['org_name'],
             party_name=primary_party,
-            color=party_color(primary_party),
+            color=get_party_color(primary_party),
             lod_tier=org_lod,
             org_category=om['org_category'],
             prefecture=om['pref_name'],
@@ -383,7 +392,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             node_type='party',
             label=get_party_formal(primary_party),
             party_name=primary_party,
-            color=party_color(primary_party),
+            color=get_party_color(primary_party),
             lod_tier=1,
         )
 
@@ -398,7 +407,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                     node_type='politician',
                     label=pol['name'],
                     party_name=pol_party,
-                    color=party_color(pol_party),
+                    color=get_party_color(pol_party),
                     lod_tier=1 if org_lod == 1 else 2,
                     prefecture=pol['pref_name'],
                     diet_member_id=pol['diet_member_id'],
@@ -413,7 +422,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                     node_type='party',
                     label=get_party_formal(pol_party),
                     party_name=pol_party,
-                    color=party_color(pol_party),
+                    color=get_party_color(pol_party),
                     lod_tier=1,
                 )
                 add_edge(pol_p_nid, pol_nid, 'affiliation', 0, 1, 1 if org_lod == 1 else 2, '所属政党')
@@ -445,32 +454,37 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             dtype = ir['donor_type'] or '個人'
             dname = (ir['payer_name'] or '不明').strip()
             dkey = ir['donor_key'] or hashlib.sha256(f'{dtype}|{dname}'.encode('utf-8')).hexdigest()[:16]
+            pref = (ir['pref'] or '不明').strip() or '不明'
+            occ_raw = (ir['occ_raw'] or '職業未記載').strip() or '職業未記載'
             if dtype == '個人':
                 dnid = f'indiv:{dkey}'
                 ntype = 'individual'
                 dcolor = '#94A3B8'
                 elod = 2 if amt >= 500_000 else 3
+                display_label = f'個人（{pref}・{occ_raw}）' if anonymize_individuals else dname
             elif dtype == '政治団体':
                 dnid = f'extorg:{dkey}'
                 ntype = 'corp'
                 dcolor = '#8B5CF6'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
+                display_label = dname
             else:
                 dnid = f'corp:{dkey}'
                 ntype = 'corp'
                 dcolor = '#F59E0B'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
+                display_label = dname
 
             ensure_node(
                 dnid,
                 node_type=ntype,
-                label=dname,
+                label=display_label,
                 party_name=primary_party if ntype != 'individual' else '',
                 color=dcolor,
                 lod_tier=elod,
                 org_category=dtype,
-                prefecture=ir['pref'],
-                occupation=ir['occ'],
+                prefecture=pref,
+                occupation=occ_raw if dtype == '個人' else ir['occ'],
                 source_pdf_name=ir['src_pdf'],
                 source_pdf_url=ir['src_pdf_url'],
             )
@@ -516,32 +530,41 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 elod = 1 if amt >= 1_000_000 else 2
             else:
                 rkey = hashlib.sha256(f'{rtype}|{rname}|{er["pref"]}'.encode('utf-8')).hexdigest()[:16]
+                rpref = (er['pref'] or '不明').strip() or '不明'
                 if rtype == '個人':
                     rnid = f'indiv_exp:{rkey}'
                     ntype = 'individual'
                     rcolor = '#94A3B8'
                     elod = 2 if amt >= 500_000 else 3
+                    exp_label = f'個人（{rpref}）' if anonymize_individuals else rname
                 else:
                     rnid = f'corp_exp:{rkey}'
                     ntype = 'corp'
                     rcolor = '#8B5CF6' if rtype == '政治団体' else '#F59E0B'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
+                    exp_label = rname
                 ensure_node(
                     rnid,
                     node_type=ntype,
-                    label=rname,
+                    label=exp_label,
                     party_name='',
                     color=rcolor,
                     lod_tier=elod,
                     org_category=rtype,
-                    prefecture=er['pref'],
+                    prefecture=rpref,
                     source_pdf_name=er['src_pdf'],
                     source_pdf_url=er['src_pdf_url'],
                 )
                 nodes[rnid]['total_in'] += amt
                 nodes[rnid]['total_volume'] += amt
 
-            add_edge(org_nid, rnid, 'expense', amt, cnt, elod, er['cat'] or '支出', er['src_pdf'], er['src_pdf_url'])
+            exp_group = (er['exp_group'] or '').strip()
+            exp_cat = (er['cat'] or '').strip()
+            if exp_group and exp_cat and exp_group not in exp_cat:
+                edge_cat = f'{exp_group}/{exp_cat}'
+            else:
+                edge_cat = exp_cat or exp_group or '支出'
+            add_edge(org_nid, rnid, 'expense', amt, cnt, elod, edge_cat, er['src_pdf'], er['src_pdf_url'])
 
         rem_exp = max(0, om['eff_exp'] - itemized_exp)
         if rem_exp > 0:
@@ -562,44 +585,62 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             nodes[oex_nid]['total_volume'] = rem_exp
             add_edge(org_nid, oex_nid, 'expense', rem_exp, 1, 2, 'その他の支出', om['src_pdf'], om['src_pdf_url'])
 
-    # 5. Precompute clean radial-cluster coordinates (x, y) & node sizes
+    # 5. Precompute 3-column + vertical party lane coordinates (CR-FM-02, CR-FM-03, CR-FM-04)
+    PARTY_LANE_ORDER = ['自民', '維新', '国民', '立憲', '公明', '参政', '共産', 'いのち', '保守', '社民', 'みらい']
     party_nodes = [n for n in nodes.values() if n['node_type'] == 'party']
-    party_nodes.sort(key=lambda n: -n['total_volume'])
-    total_p_vol = sum(max(1, n['total_volume']) for n in party_nodes) or 1
 
-    # Assign angular sectors proportional to sqrt(volume) so smaller parties remain readable
-    weights = [math.sqrt(max(1e6, n['total_volume'])) for n in party_nodes]
-    w_sum = sum(weights) or 1.0
-    cur_angle = -math.pi / 2.0
-    party_centers: Dict[str, Tuple[float, float, float]] = {}
-    for pn, w in zip(party_nodes, weights):
-        span = (w / w_sum) * 2.0 * math.pi
-        mid_a = cur_angle + span / 2.0
-        cur_angle += span
-        r_ring = 480.0 if len(party_nodes) > 1 else 0.0
-        px = round(math.cos(mid_a) * r_ring, 2)
-        py = round(math.sin(mid_a) * r_ring, 2)
-        pn['x'] = px
-        pn['y'] = py
-        pn['size'] = _log_size(pn['total_volume'], 14.0, 26.0, 3e9)
-        party_centers[pn['party_name']] = (px, py, mid_a)
+    def _party_sort_key(n: Dict[str, Any]) -> Tuple[int, int, int]:
+        pname = n['party_name'] or '無所属'
+        if pname in PARTY_LANE_ORDER:
+            return (0, PARTY_LANE_ORDER.index(pname), -n['total_volume'])
+        if pname in ('無所属', 'その他', ''):
+            return (2, 0, -n['total_volume'])
+        return (1, 0, -n['total_volume'])
 
-    # Place politicians around their party center
+    party_nodes.sort(key=_party_sort_key)
+
     pols_by_party: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for n in nodes.values():
         if n['node_type'] == 'politician':
             pols_by_party[n['party_name'] or '無所属'].append(n)
+
+    orgs_by_party_count: Dict[str, int] = defaultdict(int)
+    for oid in active_orgs:
+        orgs_by_party_count[nodes[f'org:{oid}']['party_name'] or '無所属'] += 1
+
+    lane_gap = 70.0
+    lane_heights: List[float] = []
+    for pn in party_nodes:
+        pname = pn['party_name'] or '無所属'
+        cnt = len(pols_by_party.get(pname, [])) + orgs_by_party_count.get(pname, 0)
+        lane_heights.append(max(160.0, math.sqrt(cnt + 1) * 58.0))
+
+    total_h = sum(lane_heights) + lane_gap * max(0, len(party_nodes) - 1)
+    cur_top = total_h / 2.0
+    party_lanes: Dict[str, Tuple[float, float, float]] = {}  # party_name -> (center_y, y_min, y_max)
+    for pn, lh in zip(party_nodes, lane_heights):
+        y_max = cur_top
+        y_min = cur_top - lh
+        cy = (y_top_mid := (y_max + y_min) / 2.0)
+        cur_top = y_min - lane_gap
+        pn['x'] = 0.0
+        pn['y'] = round(cy, 2)
+        pn['size'] = _log_size(pn['total_volume'], 14.0, 26.0, 3e9)
+        party_lanes[pn['party_name'] or '無所属'] = (cy, y_min, y_max)
+
+    # Place politicians within their party's vertical lane (Center column)
     for pname, plist in pols_by_party.items():
         plist.sort(key=lambda n: -n['total_volume'])
-        cx, cy, base_a = party_centers.get(pname, (0.0, 0.0, 0.0))
+        cy, y_min, y_max = party_lanes.get(pname, (0.0, -80.0, 80.0))
+        half_h = max(35.0, (y_max - y_min) * 0.42)
         for idx, pn in enumerate(plist):
-            r = 75.0 + 18.0 * math.sqrt(idx + 1)
-            ang = base_a + idx * 2.399963229728653  # golden angle
-            pn['x'] = round(cx + math.cos(ang) * r, 2)
-            pn['y'] = round(cy + math.sin(ang) * r, 2)
+            ang = idx * 2.399963229728653  # golden angle
+            frac = math.sqrt((idx + 1) / max(1, len(plist)))
+            pn['x'] = round(max(-210.0, min(210.0, math.cos(ang) * 195.0 * frac)), 2)
+            pn['y'] = round(max(y_min + 12.0, min(y_max - 12.0, cy + math.sin(ang) * half_h * frac)), 2)
             pn['size'] = _log_size(pn['total_volume'], 6.5, 13.5, 5e8)
 
-    # Place organizations around their linked politician or party center
+    # Place organizations within their linked politician/party lane (Center column)
     orgs_by_anchor: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for oid in active_orgs:
         org_nid = f'org:{oid}'
@@ -611,13 +652,15 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
         ay = nodes[anchor_id]['y'] if anchor_id in nodes else 0.0
         olist.sort(key=lambda n: -n['total_volume'])
         for idx, on in enumerate(olist):
-            r = 42.0 + 16.0 * math.sqrt(idx + 1)
+            pname = on['party_name'] or '無所属'
+            _, y_min, y_max = party_lanes.get(pname, (ay, ay - 80.0, ay + 80.0))
+            r = 36.0 + 18.0 * math.sqrt(idx + 1)
             ang = _stable_angle(on['node_id']) + idx * 2.399963229728653
-            on['x'] = round(ax + math.cos(ang) * r, 2)
-            on['y'] = round(ay + math.sin(ang) * r, 2)
+            on['x'] = round(max(-360.0, min(360.0, ax + math.cos(ang) * r)), 2)
+            on['y'] = round(max(y_min + 10.0, min(y_max - 10.0, ay + math.sin(ang) * min(r, (y_max - y_min) * 0.45))), 2)
             on['size'] = _log_size(on['total_volume'], 5.0, 16.0, 5e8)
 
-    # Place donors, recipients, and other_inc/other_exp around their connected orgs
+    # Place donors (Left), dual-role (Center), and recipients (Right) at amount-weighted centroid Y
     neighbor_orgs: Dict[str, List[Tuple[float, float, int]]] = defaultdict(list)
     for e in edges.values():
         if e['edge_type'] == 'income' and e['target_id'].startswith('org:'):
@@ -627,36 +670,111 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             src = nodes[e['source_id']]
             neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
 
+    left_nodes: List[Dict[str, Any]] = []
+    center_nodes: List[Dict[str, Any]] = [
+        n for n in nodes.values() if n['node_type'] in ('party', 'politician', 'organization')
+    ]
+    right_nodes: List[Dict[str, Any]] = []
+
     for nid, n in nodes.items():
         if n['node_type'] in ('party', 'politician', 'organization'):
             continue
         anchors = neighbor_orgs.get(nid, [])
         if anchors:
             w_tot = sum(max(1, a[2]) for a in anchors)
-            cx = sum(a[0] * max(1, a[2]) for a in anchors) / w_tot
             cy = sum(a[1] * max(1, a[2]) for a in anchors) / w_tot
         else:
-            cx, cy = 0.0, 0.0
+            cy = 0.0
 
         ang = _stable_angle(nid)
+        jitter_x = math.cos(ang) * 75.0
+        jitter_y = math.sin(ang) * 45.0
+        vol_ratio = min(1.0, math.log10(max(10_000, n['total_volume'])) / 9.0)  # 0..1
+
         if n['node_type'] == 'other_income':
-            n['x'] = round(cx - 24.0 + math.cos(ang) * 6.0, 2)
-            n['y'] = round(cy + math.sin(ang) * 14.0, 2)
             n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
+            n['x'] = round(-620.0 + math.cos(ang) * 35.0, 2)
+            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
+            left_nodes.append(n)
         elif n['node_type'] == 'other_expense':
-            n['x'] = round(cx + 24.0 + math.cos(ang) * 6.0, 2)
-            n['y'] = round(cy + math.sin(ang) * 14.0, 2)
             n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
-        elif n['node_type'] == 'corp':
-            dist = 46.0 + (hash(nid) % 55)
-            n['x'] = round(cx + math.cos(ang) * dist, 2)
-            n['y'] = round(cy + math.sin(ang) * dist, 2)
-            n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
-        else:  # individual
-            dist = 38.0 + (hash(nid) % 75)
-            n['x'] = round(cx + math.cos(ang) * dist, 2)
-            n['y'] = round(cy + math.sin(ang) * dist, 2)
-            n['size'] = _log_size(n['total_volume'], 2.0, 5.5, 1e7)
+            n['x'] = round(620.0 + math.cos(ang) * 35.0, 2)
+            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
+            right_nodes.append(n)
+        else:
+            if n['node_type'] == 'corp':
+                n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
+            else:
+                n['size'] = _log_size(n['total_volume'], 2.0, 5.5, 1e7)
+
+            is_political_org = (n.get('org_category') or '') == '政治団体'
+            is_pure_funder = (not is_political_org) and n['total_out'] > 0 and n['total_in'] == 0
+            is_pure_recipient = (not is_political_org) and n['total_in'] > 0 and n['total_out'] == 0
+            if is_pure_funder:
+                base_x = -1380.0 + vol_ratio * 600.0
+                n['x'] = round(max(-1550.0, min(-690.0, base_x + jitter_x)), 2)
+                n['y'] = round(cy + jitter_y, 2)
+                left_nodes.append(n)
+            elif is_pure_recipient:
+                base_x = 1380.0 - vol_ratio * 600.0
+                n['x'] = round(max(690.0, min(1550.0, base_x + jitter_x)), 2)
+                n['y'] = round(cy + jitter_y, 2)
+                right_nodes.append(n)
+            else:
+                # Political orgs (even single-sided) and dual-role nodes stay in Center column
+                side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
+                base_cx = 320.0 if is_political_org else 375.0
+                n['x'] = round(side * (base_cx + abs(math.cos(ang)) * 65.0), 2)
+                n['y'] = round(cy + jitter_y * 0.6, 2)
+                center_nodes.append(n)
+
+    def _resolve_overlaps(col_nodes: List[Dict[str, Any]], min_x: float, max_x: float, iterations: int = 6):
+        if len(col_nodes) < 2:
+            return
+        cell_size = 28.0
+        pad = 2.5
+        for _ in range(iterations):
+            grid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+            for idx, nd in enumerate(col_nodes):
+                gx = int(math.floor(nd['x'] / cell_size))
+                gy = int(math.floor(nd['y'] / cell_size))
+                grid[(gx, gy)].append(idx)
+
+            for i, ni in enumerate(col_nodes):
+                gx = int(math.floor(ni['x'] / cell_size))
+                gy = int(math.floor(ni['y'] / cell_size))
+                ri = max(2.0, float(ni['size']))
+                for dgx in (-1, 0, 1):
+                    for dgy in (-1, 0, 1):
+                        for j in grid.get((gx + dgx, gy + dgy), ()):
+                            if j <= i:
+                                continue
+                            nj = col_nodes[j]
+                            dx = nj['x'] - ni['x']
+                            dy = nj['y'] - ni['y']
+                            min_d = ri + max(2.0, float(nj['size'])) + pad
+                            dist_sq = dx * dx + dy * dy
+                            if dist_sq < min_d * min_d:
+                                if dist_sq < 1e-6:
+                                    a = _stable_angle(ni['node_id'] + nj['node_id'])
+                                    ux, uy = math.cos(a), math.sin(a)
+                                    dist = 0.0
+                                else:
+                                    dist = math.sqrt(dist_sq)
+                                    ux, uy = dx / dist, dy / dist
+                                push = min(14.0, 0.5 * (min_d - dist))
+                                ni['x'] = max(min_x, min(max_x, ni['x'] - ux * push))
+                                ni['y'] = ni['y'] - uy * push
+                                nj['x'] = max(min_x, min(max_x, nj['x'] + ux * push))
+                                nj['y'] = nj['y'] + uy * push
+
+        for nd in col_nodes:
+            nd['x'] = round(nd['x'], 2)
+            nd['y'] = round(nd['y'], 2)
+
+    _resolve_overlaps(left_nodes, -1650.0, -530.0)
+    _resolve_overlaps(center_nodes, -460.0, 460.0)
+    _resolve_overlaps(right_nodes, 530.0, 1650.0)
 
     meta = {
         'fiscal_year': fy,
@@ -741,28 +859,46 @@ def write_sql_batches(
 def main():
     parser = argparse.ArgumentParser(description='Giin公開DBからFundMesh D1用SQLバッチを生成')
     parser.add_argument('--db', default=DEFAULT_GIIN_PUBLIC_DB, help='Giin公開SQLite DBパス')
-    parser.add_argument('--out-dir', default=DEFAULT_OUT_DIR, help='SQLバッチ出力先ディレクトリ')
+    parser.add_argument('--target', choices=['local', 'public'], default='public', help='出力ターゲット (local=実名, public=全個人匿名)')
+    parser.add_argument('--out-dir', default=None, help='SQLバッチ出力先ディレクトリ')
     parser.add_argument('--years', default='R7,R6', help='対象年度カンマ区切り')
     args = parser.parse_args()
+
+    anonymize_individuals = args.target == 'public'
+    out_dir = args.out_dir or os.path.join(BASE_DIR, 'migrations', f'seed_batches_{args.target}')
 
     conn = sqlite3.connect(args.db)
     metas, all_nodes, all_edges = [], [], []
     try:
         for fy in [y.strip() for y in args.years.split(',') if y.strip()]:
-            meta, nodes, edges = build_graph_for_year(conn, fy)
+            meta, nodes, edges = build_graph_for_year(conn, fy, anonymize_individuals=anonymize_individuals)
             metas.append(meta)
             all_nodes.extend(nodes)
             all_edges.extend(edges)
-            print(f'[{fy}] orgs={meta["org_count"]}, nodes={meta["node_count"]}, edges={meta["edge_count"]}, inc={meta["total_income"]:,}, exp={meta["total_expense"]:,}')
+            print(f'[{fy}][{args.target}] orgs={meta["org_count"]}, nodes={meta["node_count"]}, edges={meta["edge_count"]}, inc={meta["total_income"]:,}, exp={meta["total_expense"]:,}')
     finally:
         conn.close()
 
-    files = write_sql_batches(metas, all_nodes, all_edges, args.out_dir)
+    files = write_sql_batches(metas, all_nodes, all_edges, out_dir)
+    manifest_path = os.path.join(out_dir, 'manifest.json')
+    with open(manifest_path, 'w', encoding='utf-8') as f:
+        json.dump(
+            {
+                'target': args.target,
+                'anonymize_individuals': anonymize_individuals,
+                'years': [m['fiscal_year'] for m in metas],
+                'total_nodes': len(all_nodes),
+                'total_edges': len(all_edges),
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
     summary_path = os.path.join(BASE_DIR, 'src', 'data', 'meta_summary.json')
     os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     with open(summary_path, 'w', encoding='utf-8') as f:
         json.dump({'years': metas}, f, ensure_ascii=False, indent=2)
-    print(f'[完了] SQLバッチ={len(files)}ファイル ({args.out_dir}), total_nodes={len(all_nodes)}, total_edges={len(all_edges)}')
+    print(f'[完了] target={args.target}, anonymize_individuals={anonymize_individuals}, SQLバッチ={len(files)}ファイル ({out_dir}), total_nodes={len(all_nodes)}, total_edges={len(all_edges)}')
 
 
 if __name__ == '__main__':
