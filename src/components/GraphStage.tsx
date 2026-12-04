@@ -1,14 +1,14 @@
 import React, { useEffect, useRef } from 'react';
-import { DirectedGraph } from 'graphology';
+import { MultiDirectedGraph } from 'graphology';
 import Sigma from 'sigma';
 import type { Settings } from 'sigma/settings';
 import type { NodeDisplayData, PartialButFor } from 'sigma/types';
 import { ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
 import type { FilterState, GraphEdgeRow, GraphNodeRow, ThemeMode } from '../types/graph';
-import { getEdgeColor, getEdgeSize } from '../lib/format';
+import { getEdgeColor } from '../lib/format';
 
 interface GraphStageProps {
-  graph: DirectedGraph;
+  graph: MultiDirectedGraph;
   graphRevision: number;
   theme: ThemeMode;
   filters: FilterState;
@@ -35,6 +35,11 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const sigmaRef = useRef<Sigma | null>(null);
   const hoverNodeRef = useRef<string | null>(null);
+  const focusCacheRef = useRef<{ id: string | null; neighbors: Set<string> }>({
+    id: null,
+    neighbors: new Set(),
+  });
+  const prevGraphRevisionRef = useRef<number>(-1);
 
   const stateRef = useRef({
     theme,
@@ -44,14 +49,29 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   });
   stateRef.current = { theme, filters, selectedNodeId, selectedEdgeId };
 
+  const syncFocusCache = (focusId: string | null) => {
+    if (focusCacheRef.current.id === focusId) return;
+    if (focusId && graph.hasNode(focusId)) {
+      focusCacheRef.current = {
+        id: focusId,
+        neighbors: new Set(graph.neighbors(focusId)),
+      };
+    } else {
+      focusCacheRef.current = { id: null, neighbors: new Set() };
+    }
+  };
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     const renderer = new Sigma(graph, el, {
       renderEdgeLabels: false,
-      enableEdgeEvents: true,
-      defaultEdgeType: 'arrow',
+      enableEdgeEvents: false,
+      defaultEdgeType: 'line',
+      hideEdgesOnMove: true,
+      hideLabelsOnMove: true,
+      zIndex: false,
       labelRenderedSizeThreshold: 6,
       labelDensity: 0.14,
       labelGridCellSize: 90,
@@ -101,7 +121,6 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         }
         context.restore();
       },
-      zIndex: true,
       minCameraRatio: 0.04,
       maxCameraRatio: 6,
       nodeReducer: (node, data) => {
@@ -130,22 +149,20 @@ export const GraphStage: React.FC<GraphStageProps> = ({
 
         const focusId = selId || hoverNodeRef.current;
         const isHovered = node === hoverNodeRef.current;
-        if (focusId && graph.hasNode(focusId)) {
+        if (focusId && focusCacheRef.current.id === focusId) {
           if (node === focusId) {
             res.highlighted = true;
             res.forceLabel = true;
-            res.zIndex = 10;
-          } else if (isHovered) {
-            // Keep selected highlight intact while showing label pill on hovered node
-            res.highlighted = true;
-            res.forceLabel = true;
-            res.zIndex = 12;
-          } else if (graph.areNeighbors(focusId, node)) {
-            res.zIndex = 5;
           } else {
-            res.color = t === 'dark' ? 'rgba(51, 65, 85, 0.22)' : 'rgba(203, 213, 225, 0.32)';
-            res.label = '';
-            res.zIndex = 0;
+            if (!focusCacheRef.current.neighbors.has(node)) {
+              res.color = t === 'dark' ? 'rgba(51, 65, 85, 0.22)' : 'rgba(203, 213, 225, 0.32)';
+              res.label = '';
+            }
+            if (isHovered) {
+              // Keep post-click display intact; only show the hovered node's name
+              res.label = data.label;
+              res.forceLabel = true;
+            }
           }
         }
         return res;
@@ -168,25 +185,41 @@ export const GraphStage: React.FC<GraphStageProps> = ({
             res.hidden = true;
             return res;
           }
+          if (raw.edge_type === 'expense' && f.expenseCategoryFilter !== 'all') {
+            const cat = raw.category || '';
+            const match =
+              (f.expenseCategoryFilter === 'donation' && cat.includes('寄附')) ||
+              (f.expenseCategoryFilter === 'political' && cat.startsWith('政治活動費')) ||
+              (f.expenseCategoryFilter === 'operating' && cat.startsWith('経常経費')) ||
+              (f.expenseCategoryFilter === 'other' && cat.includes('その他の支出'));
+            if (!match) {
+              res.hidden = true;
+              return res;
+            }
+          }
           if (f.minAmount > 0 && raw.edge_type !== 'affiliation' && raw.amount < f.minAmount) {
             res.hidden = true;
             return res;
           }
           res.color = getEdgeColor(raw.edge_type, t);
-          res.size = getEdgeSize(raw.amount, raw.edge_type);
         }
 
         const focusId = selId || hoverNodeRef.current;
         if (selEdge && edge === selEdge) {
           res.size = Math.max((res.size as number) || 2, 3.8);
-          res.zIndex = 10;
+          if (raw && raw.edge_type !== 'affiliation') {
+            res.type = 'arrow';
+          }
           return res;
         }
-        if (focusId && graph.hasNode(focusId)) {
-          const [src, tgt] = graph.extremities(edge);
+        if (focusId && focusCacheRef.current.id === focusId) {
+          const src = raw ? raw.source_id : graph.source(edge);
+          const tgt = raw ? raw.target_id : graph.target(edge);
           if (src === focusId || tgt === focusId) {
-            res.zIndex = 8;
             res.size = Math.max((res.size as number) || 1.5, 2.2);
+            if (raw && raw.edge_type !== 'affiliation') {
+              res.type = 'arrow';
+            }
           } else {
             res.hidden = true;
           }
@@ -198,22 +231,36 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     sigmaRef.current = renderer;
 
     renderer.on('enterNode', ({ node }) => {
+      const prevHover = hoverNodeRef.current;
       hoverNodeRef.current = node;
       el.style.cursor = 'pointer';
-      renderer.refresh();
+      const selId = stateRef.current.selectedNodeId;
+      if (selId) {
+        // Selected highlight is locked: only refresh the 1-2 hovered nodes
+        const changed = prevHover && prevHover !== node ? [prevHover, node] : [node];
+        renderer.refresh({ partialGraph: { nodes: changed }, skipIndexation: true });
+      } else {
+        syncFocusCache(node);
+        renderer.refresh({ skipIndexation: true });
+      }
     });
     renderer.on('leaveNode', () => {
+      const prevHover = hoverNodeRef.current;
       hoverNodeRef.current = null;
       el.style.cursor = 'default';
-      renderer.refresh();
+      const selId = stateRef.current.selectedNodeId;
+      if (selId) {
+        if (prevHover) {
+          renderer.refresh({ partialGraph: { nodes: [prevHover] }, skipIndexation: true });
+        }
+      } else {
+        syncFocusCache(null);
+        renderer.refresh({ skipIndexation: true });
+      }
     });
     renderer.on('clickNode', ({ node }) => {
       onSelectEdge(null);
       onSelectNode(node);
-    });
-    renderer.on('clickEdge', ({ edge }) => {
-      onSelectNode(null);
-      onSelectEdge(edge);
     });
     renderer.on('clickStage', () => {
       onSelectNode(null);
@@ -230,8 +277,17 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   useEffect(() => {
     const renderer = sigmaRef.current;
     if (!renderer) return;
+    const isGraphUpdated = prevGraphRevisionRef.current !== graphRevision;
+    prevGraphRevisionRef.current = graphRevision;
+
+    const focusId = selectedNodeId || hoverNodeRef.current;
+    if (isGraphUpdated) {
+      focusCacheRef.current = { id: null, neighbors: new Set() };
+    }
+    syncFocusCache(focusId);
+
     renderer.setSetting('labelColor', { color: theme === 'dark' ? '#f8fafc' : '#0f172a' });
-    renderer.refresh();
+    renderer.refresh(isGraphUpdated ? undefined : { skipIndexation: true });
   }, [theme, filters, selectedNodeId, selectedEdgeId, graphRevision]);
 
   // Smooth camera focus when user selects a search hit or clicks "フォーカス"

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DirectedGraph } from 'graphology';
+import { MultiDirectedGraph } from 'graphology';
 import type { FilterState, GraphEdgeRow, GraphNodeRow, MetaYear, ThemeMode } from './types/graph';
 import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors } from './lib/api';
 import { getEdgeColor, getEdgeSize } from './lib/format';
@@ -15,6 +15,7 @@ const INITIAL_FILTERS: FilterState = {
   showOthers: true,
   showAffiliations: true,
   flowFilter: 'all',
+  expenseCategoryFilter: 'all',
 };
 
 export const App: React.FC = () => {
@@ -30,7 +31,7 @@ export const App: React.FC = () => {
   const [parties, setParties] = useState<Array<{ party_name: string; color: string; node_count: number }>>([]);
   const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
 
-  const graphRef = useRef<DirectedGraph>(new DirectedGraph());
+  const graphRef = useRef<MultiDirectedGraph>(new MultiDirectedGraph());
   const pendingEdgesRef = useRef<GraphEdgeRow[]>([]);
   const [graphRevision, setGraphRevision] = useState(0);
   const [loadedStats, setLoadedStats] = useState({ nodes: 0, edges: 0, stage: 'Tier 1', isLoading: true });
@@ -54,6 +55,7 @@ export const App: React.FC = () => {
   const mergeIntoGraph = useCallback(
     (nodes: GraphNodeRow[], edges: GraphEdgeRow[], currentTheme: ThemeMode) => {
       const g = graphRef.current;
+      let addedNodes = 0;
       for (const n of nodes) {
         if (!g.hasNode(n.node_id)) {
           g.addNode(n.node_id, {
@@ -64,18 +66,19 @@ export const App: React.FC = () => {
             color: n.color,
             raw: n,
           });
+          addedNodes += 1;
         }
       }
 
-      const allEdges = [...pendingEdgesRef.current, ...edges];
-      const stillPending: GraphEdgeRow[] = [];
-      for (const e of allEdges) {
+      const edgesToTry = addedNodes > 0 ? [...pendingEdgesRef.current, ...edges] : edges;
+      const stillPending: GraphEdgeRow[] = addedNodes > 0 ? [] : pendingEdgesRef.current;
+      for (const e of edgesToTry) {
         if (g.hasEdge(e.edge_id)) continue;
         if (g.hasNode(e.source_id) && g.hasNode(e.target_id)) {
           g.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {
             size: getEdgeSize(e.amount, e.edge_type),
             color: getEdgeColor(e.edge_type, currentTheme),
-            type: e.edge_type === 'affiliation' ? 'line' : 'arrow',
+            type: 'line',
             raw: e,
           });
         } else {
@@ -207,14 +210,11 @@ export const App: React.FC = () => {
     return (graphRef.current.getEdgeAttribute(selectedEdgeId, 'raw') as GraphEdgeRow) || null;
   }, [selectedEdgeId, graphRevision]);
 
-  const neighborNodesMap = useMemo(() => {
-    const map = new Map<string, GraphNodeRow>();
+  const getNodeById = useCallback((nodeId: string): GraphNodeRow | undefined => {
     const g = graphRef.current;
-    g.forEachNode((id, attr) => {
-      if (attr.raw) map.set(id, attr.raw as GraphNodeRow);
-    });
-    return map;
-  }, [graphRevision]);
+    if (!g.hasNode(nodeId)) return undefined;
+    return g.getNodeAttribute(nodeId, 'raw') as GraphNodeRow | undefined;
+  }, []);
 
   return (
     <div className="w-screen h-screen relative overflow-hidden">
@@ -257,7 +257,7 @@ export const App: React.FC = () => {
       <DetailPopup
         selectedNode={selectedNode}
         selectedEdge={selectedEdge}
-        neighborNodes={neighborNodesMap}
+        getNodeById={getNodeById}
         neighborEdges={neighborEdges}
         isLoadingNeighbors={isLoadingNeighbors}
         onClose={() => {
@@ -267,29 +267,30 @@ export const App: React.FC = () => {
         onFocusNode={handleFocusNode}
       />
 
-      {/* Bottom-left Legend */}
-      <div className="fixed bottom-5 left-5 z-20 glass-panel rounded-xl px-3.5 py-2.5 text-[11px] shadow-lg flex flex-wrap items-center gap-x-4 gap-y-1.5 max-w-[75vw]">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
-          <span>収入（IN →）</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--expense-color)' }} />
-          <span>支出（OUT →）</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-500" />
-          <span>法人</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full inline-block bg-violet-500" />
-          <span>外部政治団体</span>
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full inline-block bg-slate-400" />
-          <span>個人</span>
-        </span>
-        <span className="opacity-70">※ 政党・議員・関係団体は公式政党カラー</span>
+      {/* Bottom-left Legend & Policy Notice */}
+      <div className="fixed bottom-5 left-5 z-20 glass-panel rounded-xl px-3.5 py-2.5 text-[11px] shadow-lg flex flex-col gap-1.5 max-w-[78vw]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
+            <span>収入（IN →）</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--expense-color)' }} />
+            <span>支出（OUT →）</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-500" />
+            <span>法人</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full inline-block bg-slate-400" />
+            <span>個人</span>
+          </span>
+          <span className="opacity-70">※ 左列:資金提供 / 中央:政党・議員・政治団体 / 右列:支出先</span>
+        </div>
+        <div className="text-[10px] opacity-75 leading-relaxed border-t pt-1" style={{ borderColor: 'var(--border-color)' }}>
+          出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 年間寄附合計100万円未満の個人は「個人（都道府県・職業）」として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
+        </div>
       </div>
     </div>
   );

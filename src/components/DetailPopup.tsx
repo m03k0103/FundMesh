@@ -10,7 +10,7 @@ function isSafeHttpUrl(url: string | undefined): url is string {
 interface DetailPopupProps {
   selectedNode: GraphNodeRow | null;
   selectedEdge: GraphEdgeRow | null;
-  neighborNodes: Map<string, GraphNodeRow>;
+  getNodeById: (nodeId: string) => GraphNodeRow | undefined;
   neighborEdges: GraphEdgeRow[];
   isLoadingNeighbors: boolean;
   onClose: () => void;
@@ -20,7 +20,7 @@ interface DetailPopupProps {
 export const DetailPopup: React.FC<DetailPopupProps> = ({
   selectedNode,
   selectedEdge,
-  neighborNodes,
+  getNodeById,
   neighborEdges,
   isLoadingNeighbors,
   onClose,
@@ -29,8 +29,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   if (!selectedNode && !selectedEdge) return null;
 
   if (selectedEdge && !selectedNode) {
-    const src = neighborNodes.get(selectedEdge.source_id);
-    const tgt = neighborNodes.get(selectedEdge.target_id);
+    const src = getNodeById(selectedEdge.source_id);
+    const tgt = getNodeById(selectedEdge.target_id);
     return (
       <aside className="fixed top-20 right-4 z-30 w-80 sm:w-96 glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-110px)] overflow-y-auto">
         <div className="flex items-start justify-between gap-2 mb-3">
@@ -213,7 +213,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             ) : (
               <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
                 {incoming.slice(0, 25).map((e) => {
-                  const peer = neighborNodes.get(e.source_id);
+                  const peer = getNodeById(e.source_id);
                   return (
                     <button
                       key={e.edge_id}
@@ -241,7 +241,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             ) : (
               <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
                 {outgoing.slice(0, 25).map((e) => {
-                  const peer = neighborNodes.get(e.target_id);
+                  const peer = getNodeById(e.target_id);
                   return (
                     <button
                       key={e.edge_id}
@@ -250,7 +250,12 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
                       className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-rose-500/10 flex items-center justify-between gap-2 cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-subtle)' }}
                     >
-                      <span className="truncate">{peer ? peer.label : e.target_id}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate">{peer ? peer.label : e.target_id}</div>
+                        {e.category && (
+                          <div className="text-[10px] opacity-65 truncate">{e.category}</div>
+                        )}
+                      </div>
                       <span className="font-mono text-[11px] shrink-0">{formatYen(e.amount)}</span>
                     </button>
                   );
@@ -267,7 +272,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
               <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
                 {affiliations.slice(0, 25).map((e) => {
                   const peerId = e.source_id === selectedNode.node_id ? e.target_id : e.source_id;
-                  const peer = neighborNodes.get(peerId);
+                  const peer = getNodeById(peerId);
                   return (
                     <button
                       key={e.edge_id}
