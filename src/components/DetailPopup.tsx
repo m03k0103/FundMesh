@@ -1,7 +1,11 @@
 import React from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText } from 'lucide-react';
+import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink } from 'lucide-react';
 import type { GraphEdgeRow, GraphNodeRow } from '../types/graph';
-import { formatYen, getEdgeTypeLabel, getNodeTypeLabel } from '../lib/format';
+import { formatYen, getEdgeTypeLabel, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
+
+function isSafeHttpUrl(url: string | undefined): url is string {
+  return Boolean(url && /^https?:\/\//i.test(url));
+}
 
 interface DetailPopupProps {
   selectedNode: GraphNodeRow | null;
@@ -80,9 +84,21 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             <div className="text-[11px] opacity-75">区分: {selectedEdge.category}</div>
           )}
           {selectedEdge.source_pdf_name && (
-            <div className="flex items-center gap-1.5 text-[11px] opacity-75 break-all">
+            <div className="flex items-center gap-1.5 text-[11px] opacity-85 break-all">
               <FileText className="w-3.5 h-3.5 shrink-0" />
-              <span>{selectedEdge.source_pdf_name}</span>
+              {isSafeHttpUrl(selectedEdge.source_pdf_url) ? (
+                <a
+                  href={selectedEdge.source_pdf_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline"
+                >
+                  <span>{selectedEdge.source_pdf_name}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                </a>
+              ) : (
+                <span>{selectedEdge.source_pdf_name}</span>
+              )}
             </div>
           )}
         </div>
@@ -112,8 +128,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-500/15">
               {getNodeTypeLabel(selectedNode.node_type)}
             </span>
-            {selectedNode.party_name && (
-              <span className="text-[11px] font-semibold opacity-80">{selectedNode.party_name}</span>
+            {selectedNode.party_name && selectedNode.node_type !== 'party' && (
+              <span className="text-[11px] font-semibold opacity-80">{getPartyFormalName(selectedNode.party_name)}</span>
             )}
           </div>
           <h2 className="text-base font-bold mt-1 leading-snug break-words">{selectedNode.label}</h2>
@@ -164,9 +180,22 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
       </div>
 
       {selectedNode.source_pdf_name && (
-        <div className="flex items-center gap-1.5 text-[11px] opacity-75 mb-3 break-all">
+        <div className="flex items-center gap-1.5 text-[11px] opacity-85 mb-3 break-all">
           <FileText className="w-3.5 h-3.5 shrink-0" />
-          <span>出典: {selectedNode.source_pdf_name}</span>
+          <span>出典: </span>
+          {isSafeHttpUrl(selectedNode.source_pdf_url) ? (
+            <a
+              href={selectedNode.source_pdf_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 hover:underline"
+            >
+              <span>{selectedNode.source_pdf_name}</span>
+              <ExternalLink className="w-3 h-3 shrink-0" />
+            </a>
+          ) : (
+            <span>{selectedNode.source_pdf_name}</span>
+          )}
         </div>
       )}
 

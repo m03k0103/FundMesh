@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 from collections import defaultdict
 from typing import Any, Dict, List, Tuple
@@ -54,6 +55,32 @@ PARTY_COLORS: Dict[str, str] = {
 
 FY_LABELS = {'R7': '令和7年', 'R6': '令和6年'}
 
+PARTY_FORMAL_NAMES: Dict[str, str] = {
+    '自民': '自由民主党',
+    '立憲': '立憲民主党',
+    '維新': '日本維新の会',
+    '国民': '国民民主党',
+    '公明': '公明党',
+    '参政': '参政党',
+    'みらい': 'チームみらい',
+    '共産': '日本共産党',
+    'いのち': 'いのちの党（旧・れいわ新選組）',
+    '社民': '社会民主党',
+    '保守': '日本保守党',
+    '中道': '中道改革連合',
+    '民主改革の会': '民主改革の会',
+    '沖縄': '沖縄の風',
+    '無所属': '無所属',
+}
+
+SPLIT_PDF_RE = re.compile(r'(?:[（(]\s*[0-9０-９]+\s*[／/]\s*[0-9０-９]+\s*[）)]|〔[^〕]*〕)')
+
+
+def normalize_org_name(name: str) -> str:
+    """分割PDFサフィックス（例: '（１０／１１）〔支出(6)〕'）を除去して団体名を正規化する。"""
+    cleaned = SPLIT_PDF_RE.sub('', name or '')
+    return re.sub(r'\s+', ' ', cleaned).strip()
+
 
 def party_color(party: str) -> str:
     return PARTY_COLORS.get((party or '').strip(), '#64748B')
@@ -81,12 +108,50 @@ def _sql_str(val: Any) -> str:
 def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
     conn.row_factory = sqlite3.Row
 
+    # Load formal party names from parties table (fallback to PARTY_FORMAL_NAMES)
+    formal_party_map = dict(PARTY_FORMAL_NAMES)
+    try:
+        for pr in conn.execute('SELECT party_name, party_full_name FROM parties').fetchall():
+            short = (pr['party_name'] or '').strip()
+            full = (pr['party_full_name'] or '').strip()
+            if short and full:
+                formal_party_map[short] = full
+    except sqlite3.OperationalError:
+        pass
+
+    def get_party_formal(short_name: str) -> str:
+        s = (short_name or '').strip()
+        return formal_party_map.get(s, s or '無所属')
+
+    # Build canonical_org_id map to merge split-PDF organizations (e.g. '自由民主党本部（１／１１）...')
+    split_groups: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+    for orow in conn.execute(
+        '''SELECT o.org_id, o.org_name, COALESCE(pf.pref_name, '') AS pref_name
+           FROM organizations o
+           LEFT JOIN prefectures pf ON pf.pref_code = o.pref_code'''
+    ).fetchall():
+        raw_name = orow['org_name'] or ''
+        if SPLIT_PDF_RE.search(raw_name):
+            norm = normalize_org_name(raw_name)
+            if norm:
+                split_groups[(norm, orow['pref_name'] or '')].append(int(orow['org_id']))
+
+    canonical_org_id: Dict[int, int] = {}
+    for _key, oids in split_groups.items():
+        canon = min(oids)
+        for oid_val in oids:
+            canonical_org_id[oid_val] = canon
+
+    def canon_oid(raw_oid: int) -> int:
+        return canonical_org_id.get(raw_oid, raw_oid)
+
     # 1. Reports & orgs for this fiscal year
     reports = conn.execute(
         '''SELECT r.report_id, r.org_id, r.fiscal_year,
                   COALESCE(r.income_current_year, 0) AS inc_curr,
                   COALESCE(r.total_expense, 0) AS exp_tot,
-                  COALESCE(r.source_pdf_name, o.source_pdf_name, '') AS src_pdf,
+                  COALESCE(NULLIF(r.org_source_pdf_name, ''), NULLIF(o.org_source_pdf_name, ''), r.source_pdf_name, o.source_pdf_name, '') AS src_pdf,
+                  COALESCE(r.pdf_url, '') AS src_pdf_url,
                   o.org_name, COALESCE(o.org_category, '') AS org_category,
                   COALESCE(pf.pref_name, '') AS pref_name
            FROM reports r
@@ -102,7 +167,8 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                   COALESCE(d.donor_key, '') AS donor_key,
                   COALESCE(i.payer_prefecture, '不明') AS pref,
                   COALESCE(i.occupation_category, 'その他・不明') AS occ,
-                  COALESCE(i.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
+                  COALESCE(NULLIF(i.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), i.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
+                  COALESCE(r.pdf_url, '') AS src_pdf_url,
                   SUM(i.amount) AS amt, COUNT(*) AS cnt
            FROM income_details i
            JOIN reports r ON r.report_id = i.report_id
@@ -117,7 +183,8 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                   COALESCE(e.payee_prefecture, '不明') AS pref,
                   COALESCE(e.category, '') AS cat,
                   e.is_other_aggregate,
-                  COALESCE(e.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
+                  COALESCE(NULLIF(e.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), e.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
+                  COALESCE(r.pdf_url, '') AS src_pdf_url,
                   SUM(e.amount) AS amt, COUNT(*) AS cnt
            FROM expense_details e
            JOIN reports r ON r.report_id = e.report_id
@@ -129,35 +196,42 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
     inc_by_org: Dict[int, List[sqlite3.Row]] = defaultdict(list)
     inc_sum_by_org: Dict[int, int] = defaultdict(int)
     for r in inc_rows:
-        oid = int(r['org_id'])
+        oid = canon_oid(int(r['org_id']))
         inc_by_org[oid].append(r)
         inc_sum_by_org[oid] += int(r['amt'])
 
     exp_by_org: Dict[int, List[sqlite3.Row]] = defaultdict(list)
     exp_sum_by_org: Dict[int, int] = defaultdict(int)
     for r in exp_rows:
-        oid = int(r['org_id'])
+        oid = canon_oid(int(r['org_id']))
         exp_by_org[oid].append(r)
         exp_sum_by_org[oid] += int(r['amt'])
 
-    # Aggregate report totals per org_id (in case multiple reports exist)
+    # Aggregate report totals per canonical org_id (merging split-PDF reports)
     org_meta: Dict[int, Dict[str, Any]] = {}
     for r in reports:
-        oid = int(r['org_id'])
+        oid = canon_oid(int(r['org_id']))
+        clean_name = normalize_org_name(r['org_name']) or r['org_name']
+        cat = r['org_category'] or ''
         if oid not in org_meta:
             org_meta[oid] = {
                 'org_id': oid,
-                'org_name': r['org_name'],
-                'org_category': r['org_category'],
+                'org_name': clean_name,
+                'org_category': cat,
                 'pref_name': r['pref_name'],
                 'inc_curr': 0,
                 'exp_tot': 0,
                 'src_pdf': r['src_pdf'],
+                'src_pdf_url': r['src_pdf_url'],
             }
+        elif org_meta[oid]['org_category'] in ('', 'その他の政治団体') and cat and cat != 'その他の政治団体':
+            org_meta[oid]['org_category'] = cat
         org_meta[oid]['inc_curr'] += int(r['inc_curr'])
         org_meta[oid]['exp_tot'] += int(r['exp_tot'])
         if not org_meta[oid]['src_pdf'] and r['src_pdf']:
             org_meta[oid]['src_pdf'] = r['src_pdf']
+        if not org_meta[oid]['src_pdf_url'] and r['src_pdf_url']:
+            org_meta[oid]['src_pdf_url'] = r['src_pdf_url']
 
     # Filter out organizations where BOTH income AND expense are 0
     active_orgs: Dict[int, Dict[str, Any]] = {}
@@ -178,11 +252,12 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
            FROM organization_party_links opl
            JOIN parties pt ON pt.party_id = opl.party_id'''
     ).fetchall():
-        oid = int(r['org_id'])
+        oid = canon_oid(int(r['org_id']))
         if oid in active_orgs and r['party_name'] not in org_party_map[oid]:
             org_party_map[oid].append(r['party_name'])
 
     org_pol_map: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    org_pol_seen: Dict[int, set[int]] = defaultdict(set)
     pol_info: Dict[int, Dict[str, Any]] = {}
     for r in conn.execute(
         '''SELECT opol.org_id, p.politician_id, p.diet_member_id, p.name, p.house, p.party,
@@ -192,10 +267,13 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
            LEFT JOIN prefectures pf ON pf.pref_code = p.pref_code
            GROUP BY opol.org_id, p.politician_id'''
     ).fetchall():
-        oid = int(r['org_id'])
+        oid = canon_oid(int(r['org_id']))
         if oid not in active_orgs:
             continue
         pid = int(r['politician_id'])
+        if pid in org_pol_seen[oid]:
+            continue
+        org_pol_seen[oid].add(pid)
         p_obj = {
             'politician_id': pid,
             'diet_member_id': r['diet_member_id'] or '',
@@ -234,6 +312,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 'diet_member_id': kwargs.get('diet_member_id', ''),
                 'house': kwargs.get('house', ''),
                 'source_pdf_name': kwargs.get('source_pdf_name', ''),
+                'source_pdf_url': kwargs.get('source_pdf_url', ''),
             }
         else:
             n = nodes[nid]
@@ -245,7 +324,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             if not n['occupation'] and kwargs.get('occupation'):
                 n['occupation'] = kwargs['occupation']
 
-    def add_edge(src: str, tgt: str, etype: str, amount: int, tx_count: int, lod_tier: int, category: str = '', src_pdf: str = ''):
+    def add_edge(src: str, tgt: str, etype: str, amount: int, tx_count: int, lod_tier: int, category: str = '', src_pdf: str = '', src_pdf_url: str = ''):
         if src == tgt:
             return
         eid = f'{etype}:{src}->{tgt}'
@@ -265,6 +344,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 'lod_tier': lod_tier,
                 'category': category,
                 'source_pdf_name': src_pdf,
+                'source_pdf_url': src_pdf_url,
             }
 
     # Rank active orgs by volume to assign lod_tier=1 to top 120 or >= 5M yen or having expense details
@@ -290,6 +370,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             org_category=om['org_category'],
             prefecture=om['pref_name'],
             source_pdf_name=om['src_pdf'],
+            source_pdf_url=om['src_pdf_url'],
         )
         nodes[org_nid]['total_in'] = om['eff_inc']
         nodes[org_nid]['total_out'] = om['eff_exp']
@@ -300,7 +381,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
         ensure_node(
             p_nid,
             node_type='party',
-            label=primary_party,
+            label=get_party_formal(primary_party),
             party_name=primary_party,
             color=party_color(primary_party),
             lod_tier=1,
@@ -330,7 +411,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 ensure_node(
                     pol_p_nid,
                     node_type='party',
-                    label=pol_party,
+                    label=get_party_formal(pol_party),
                     party_name=pol_party,
                     color=party_color(pol_party),
                     lod_tier=1,
@@ -391,10 +472,11 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 prefecture=ir['pref'],
                 occupation=ir['occ'],
                 source_pdf_name=ir['src_pdf'],
+                source_pdf_url=ir['src_pdf_url'],
             )
             nodes[dnid]['total_out'] += amt
             nodes[dnid]['total_volume'] += amt
-            add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'])
+            add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'])
 
         rem_inc = max(0, om['eff_inc'] - itemized_inc)
         if rem_inc > 0:
@@ -409,10 +491,11 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 org_category='その他収入（総括表差額）',
                 prefecture=om['pref_name'],
                 source_pdf_name=om['src_pdf'],
+                source_pdf_url=om['src_pdf_url'],
             )
             nodes[oin_nid]['total_out'] = rem_inc
             nodes[oin_nid]['total_volume'] = rem_inc
-            add_edge(oin_nid, org_nid, 'income', rem_inc, 1, 2, 'その他の収入', om['src_pdf'])
+            add_edge(oin_nid, org_nid, 'income', rem_inc, 1, 2, 'その他の収入', om['src_pdf'], om['src_pdf_url'])
 
         # 4. Add expense edges (org -> recipient) & other_expense aggregate
         itemized_exp = 0
@@ -422,13 +505,14 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
             itemized_exp += amt
             rtype = er['recipient_type'] or '不明'
             rname = (er['payee_name'] or '不明').strip()
-            rec_oid = er['recipient_org_id']
+            rec_oid_raw = er['recipient_org_id']
+            rec_oid = canon_oid(int(rec_oid_raw)) if rec_oid_raw is not None else None
 
             if er['is_other_aggregate']:
                 continue  # Folded into other_expense below
 
-            if rec_oid is not None and int(rec_oid) in active_orgs:
-                rnid = f'org:{int(rec_oid)}'
+            if rec_oid is not None and rec_oid in active_orgs:
+                rnid = f'org:{rec_oid}'
                 elod = 1 if amt >= 1_000_000 else 2
             else:
                 rkey = hashlib.sha256(f'{rtype}|{rname}|{er["pref"]}'.encode('utf-8')).hexdigest()[:16]
@@ -452,11 +536,12 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                     org_category=rtype,
                     prefecture=er['pref'],
                     source_pdf_name=er['src_pdf'],
+                    source_pdf_url=er['src_pdf_url'],
                 )
                 nodes[rnid]['total_in'] += amt
                 nodes[rnid]['total_volume'] += amt
 
-            add_edge(org_nid, rnid, 'expense', amt, cnt, elod, er['cat'] or '支出', er['src_pdf'])
+            add_edge(org_nid, rnid, 'expense', amt, cnt, elod, er['cat'] or '支出', er['src_pdf'], er['src_pdf_url'])
 
         rem_exp = max(0, om['eff_exp'] - itemized_exp)
         if rem_exp > 0:
@@ -471,10 +556,11 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
                 org_category='その他支出（総括表差額）',
                 prefecture=om['pref_name'],
                 source_pdf_name=om['src_pdf'],
+                source_pdf_url=om['src_pdf_url'],
             )
             nodes[oex_nid]['total_in'] = rem_exp
             nodes[oex_nid]['total_volume'] = rem_exp
-            add_edge(org_nid, oex_nid, 'expense', rem_exp, 1, 2, 'その他の支出', om['src_pdf'])
+            add_edge(org_nid, oex_nid, 'expense', rem_exp, 1, 2, 'その他の支出', om['src_pdf'], om['src_pdf_url'])
 
     # 5. Precompute clean radial-cluster coordinates (x, y) & node sizes
     party_nodes = [n for n in nodes.values() if n['node_type'] == 'party']
@@ -496,7 +582,7 @@ def build_graph_for_year(conn: sqlite3.Connection, fy: str) -> Tuple[Dict[str, A
         pn['x'] = px
         pn['y'] = py
         pn['size'] = _log_size(pn['total_volume'], 14.0, 26.0, 3e9)
-        party_centers[pn['label']] = (px, py, mid_a)
+        party_centers[pn['party_name']] = (px, py, mid_a)
 
     # Place politicians around their party center
     pols_by_party: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -627,12 +713,12 @@ def write_sql_batches(
         for n in chunk:
             stmts.append(
                 "INSERT INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
-                "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name) VALUES ("
+                "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url) VALUES ("
                 f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
                 f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
                 f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
                 f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
-                f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])});"
+                f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])});"
             )
         emit(stmts)
 
@@ -642,10 +728,10 @@ def write_sql_batches(
         stmts = []
         for e in chunk:
             stmts.append(
-                "INSERT INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name) VALUES ("
+                "INSERT INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url) VALUES ("
                 f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
                 f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
-                f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])});"
+                f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])});"
             )
         emit(stmts)
 

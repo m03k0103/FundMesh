@@ -63,7 +63,7 @@ export default {
         let nodeSql =
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
           'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-          'diet_member_id, house, source_pdf_name ' +
+          'diet_member_id, house, source_pdf_name, source_pdf_url ' +
           'FROM graph_nodes WHERE fiscal_year = ? AND lod_tier = ?';
         const nodeArgs: unknown[] = [fy, lod];
         if (party && party !== 'all') {
@@ -79,7 +79,7 @@ export default {
         const nodes = hasMoreNodes ? rawNodes.slice(0, limit) : rawNodes;
 
         const edgesRes = await env.DB.prepare(
-          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name ' +
+          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url ' +
             'FROM graph_edges WHERE fiscal_year = ? AND lod_tier = ? ' +
             'ORDER BY amount DESC LIMIT ? OFFSET ?'
         )
@@ -112,7 +112,7 @@ export default {
         const res = await env.DB.prepare(
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
             'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-            'diet_member_id, house, source_pdf_name ' +
+            'diet_member_id, house, source_pdf_name, source_pdf_url ' +
             'FROM graph_nodes WHERE fiscal_year = ? AND (label LIKE ? OR party_name LIKE ? OR prefecture LIKE ?) ' +
             'ORDER BY total_volume DESC LIMIT ?'
         )
@@ -130,7 +130,7 @@ export default {
         const nodeRow = await env.DB.prepare(
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
             'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-            'diet_member_id, house, source_pdf_name ' +
+            'diet_member_id, house, source_pdf_name, source_pdf_url ' +
             'FROM graph_nodes WHERE fiscal_year = ? AND node_id = ?'
         )
           .bind(fy, nodeId)
@@ -141,7 +141,7 @@ export default {
         }
 
         const edgesRes = await env.DB.prepare(
-          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name ' +
+          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url ' +
             'FROM graph_edges WHERE fiscal_year = ? AND (source_id = ? OR target_id = ?) ' +
             'ORDER BY amount DESC LIMIT 400'
         )
@@ -165,7 +165,7 @@ export default {
           const nRes = await env.DB.prepare(
             `SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size,
                     total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation,
-                    diet_member_id, house, source_pdf_name
+                    diet_member_id, house, source_pdf_name, source_pdf_url
              FROM graph_nodes WHERE fiscal_year = ? AND node_id IN (${placeholders})`
           )
             .bind(fy, ...chunk)

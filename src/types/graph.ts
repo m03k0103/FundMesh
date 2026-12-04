@@ -41,6 +41,7 @@ export interface GraphNodeRow {
   diet_member_id: string;
   house: string;
   source_pdf_name: string;
+  source_pdf_url: string;
 }
 
 export interface GraphEdgeRow {
@@ -54,6 +55,7 @@ export interface GraphEdgeRow {
   lod_tier: number;
   category: string;
   source_pdf_name: string;
+  source_pdf_url: string;
 }
 
 export interface GraphChunkResponse {

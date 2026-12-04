@@ -1,6 +1,10 @@
 -- FundMesh D1 (SQLite) スキーマ
 -- 個人情報保護のため個人の詳細住所は一切格納しない
 
+DROP TABLE IF EXISTS graph_edges;
+DROP TABLE IF EXISTS graph_nodes;
+DROP TABLE IF EXISTS meta_years;
+
 CREATE TABLE IF NOT EXISTS meta_years (
     fiscal_year TEXT PRIMARY KEY,
     label TEXT NOT NULL,
@@ -32,6 +36,7 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
     diet_member_id TEXT NOT NULL DEFAULT '',
     house TEXT NOT NULL DEFAULT '',
     source_pdf_name TEXT NOT NULL DEFAULT '',
+    source_pdf_url TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (fiscal_year, node_id)
 );
 
@@ -46,6 +51,7 @@ CREATE TABLE IF NOT EXISTS graph_edges (
     lod_tier INTEGER NOT NULL DEFAULT 3,
     category TEXT NOT NULL DEFAULT '',
     source_pdf_name TEXT NOT NULL DEFAULT '',
+    source_pdf_url TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (fiscal_year, edge_id)
 );
 
