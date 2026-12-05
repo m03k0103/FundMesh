@@ -133,10 +133,6 @@ export const GraphStage: React.FC<GraphStageProps> = ({
             res.hidden = true;
             return res;
           }
-          if (!f.showOthers && (raw.node_type === 'other_income' || raw.node_type === 'other_expense')) {
-            res.hidden = true;
-            return res;
-          }
           if (f.party !== 'all' && raw.party_name && raw.party_name !== f.party && raw.node_type !== 'corp' && raw.node_type !== 'individual') {
             res.hidden = true;
             return res;
@@ -190,8 +186,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
             const match =
               (f.expenseCategoryFilter === 'donation' && cat.includes('寄附')) ||
               (f.expenseCategoryFilter === 'political' && cat.startsWith('政治活動費')) ||
-              (f.expenseCategoryFilter === 'operating' && cat.startsWith('経常経費')) ||
-              (f.expenseCategoryFilter === 'other' && cat.includes('その他の支出'));
+              (f.expenseCategoryFilter === 'operating' && cat.startsWith('経常経費'));
             if (!match) {
               res.hidden = true;
               return res;

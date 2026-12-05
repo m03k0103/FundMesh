@@ -12,7 +12,6 @@ const INITIAL_FILTERS: FilterState = {
   party: 'all',
   minAmount: 0,
   showIndividuals: true,
-  showOthers: true,
   showAffiliations: true,
   flowFilter: 'all',
   expenseCategoryFilter: 'all',
@@ -43,6 +42,10 @@ export const App: React.FC = () => {
   const [focusTrigger, setFocusTrigger] = useState(0);
 
   const [neighborEdges, setNeighborEdges] = useState<GraphEdgeRow[]>([]);
+  const [neighborOtherAmounts, setNeighborOtherAmounts] = useState<{ income: number; expense: number }>({
+    income: 0,
+    expense: 0,
+  });
   const [isLoadingNeighbors, setIsLoadingNeighbors] = useState(false);
   const [tier3Status, setTier3Status] = useState<'idle' | 'loading' | 'loaded'>('idle');
   const tier3ControllerRef = useRef<AbortController | null>(null);
@@ -59,6 +62,7 @@ export const App: React.FC = () => {
       const g = graphRef.current;
       let addedNodes = 0;
       for (const n of nodes) {
+        if (n.node_type === 'other_income' || n.node_type === 'other_expense') continue;
         if (!g.hasNode(n.node_id)) {
           g.addNode(n.node_id, {
             label: n.label,
@@ -75,6 +79,7 @@ export const App: React.FC = () => {
       const edgesToTry = addedNodes > 0 ? [...pendingEdgesRef.current, ...edges] : edges;
       const stillPending: GraphEdgeRow[] = addedNodes > 0 ? [] : pendingEdgesRef.current;
       for (const e of edgesToTry) {
+        if (e.source_id.startsWith('other_inc:') || e.target_id.startsWith('other_exp:')) continue;
         if (g.hasEdge(e.edge_id)) continue;
         if (g.hasNode(e.source_id) && g.hasNode(e.target_id)) {
           g.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {
@@ -202,16 +207,22 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!selectedNodeId) {
       setNeighborEdges([]);
+      setNeighborOtherAmounts({ income: 0, expense: 0 });
       return;
     }
     let cancelled = false;
     setIsLoadingNeighbors(true);
+    setNeighborOtherAmounts({ income: 0, expense: 0 });
     fetchNodeNeighbors(filters.fiscalYear, selectedNodeId)
       .then((res) => {
         if (cancelled) return;
         const nodesToMerge = res.node ? [res.node, ...res.neighbors] : res.neighbors;
         mergeIntoGraph(nodesToMerge, res.edges, theme);
         setNeighborEdges(res.edges);
+        setNeighborOtherAmounts({
+          income: res.other_income_amount ?? 0,
+          expense: res.other_expense_amount ?? 0,
+        });
       })
       .finally(() => {
         if (!cancelled) setIsLoadingNeighbors(false);
@@ -300,6 +311,8 @@ export const App: React.FC = () => {
         selectedEdge={selectedEdge}
         getNodeById={getNodeById}
         neighborEdges={neighborEdges}
+        otherIncomeAmount={neighborOtherAmounts.income}
+        otherExpenseAmount={neighborOtherAmounts.expense}
         isLoadingNeighbors={isLoadingNeighbors}
         onClose={() => {
           setSelectedNodeId(null);

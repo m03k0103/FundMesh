@@ -72,14 +72,18 @@ export interface NodeNeighborsResponse {
   node: GraphNodeRow | null;
   neighbors: GraphNodeRow[];
   edges: GraphEdgeRow[];
+  other_income_amount?: number;
+  other_expense_amount?: number;
 }
+
+export type ExpenseCategoryFilter = 'all' | 'donation' | 'political' | 'operating';
 
 export interface FilterState {
   fiscalYear: string;
   party: string;
   minAmount: number;
   showIndividuals: boolean;
-  showOthers: boolean;
   showAffiliations: boolean;
   flowFilter: 'all' | 'income' | 'expense';
+  expenseCategoryFilter: ExpenseCategoryFilter;
 }

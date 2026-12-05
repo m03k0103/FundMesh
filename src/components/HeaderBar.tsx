@@ -217,7 +217,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <option value="donation">寄附・交付金</option>
             <option value="political">政治活動費</option>
             <option value="operating">経常経費</option>
-            <option value="other">その他の支出</option>
           </select>
         )}
 
@@ -243,15 +242,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             onChange={(e) => onChangeFilters({ showIndividuals: e.target.checked })}
           />
           <span>個人</span>
-        </label>
-
-        <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none" style={{ borderColor: 'var(--border-color)' }}>
-          <input
-            type="checkbox"
-            checked={filters.showOthers}
-            onChange={(e) => onChangeFilters({ showOthers: e.target.checked })}
-          />
-          <span>その他収支</span>
         </label>
 
         <button

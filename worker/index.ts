@@ -64,7 +64,7 @@ export default {
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
           'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
           'diet_member_id, house, source_pdf_name, source_pdf_url ' +
-          'FROM graph_nodes WHERE fiscal_year = ? AND lod_tier = ?';
+          "FROM graph_nodes WHERE fiscal_year = ? AND lod_tier = ? AND node_type NOT IN ('other_income', 'other_expense')";
         const nodeArgs: unknown[] = [fy, lod];
         if (party && party !== 'all') {
           nodeSql += " AND (party_name = ? OR node_type IN ('corp', 'individual'))";
@@ -80,7 +80,7 @@ export default {
 
         const edgesRes = await env.DB.prepare(
           'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url ' +
-            'FROM graph_edges WHERE fiscal_year = ? AND lod_tier = ? ' +
+            "FROM graph_edges WHERE fiscal_year = ? AND lod_tier = ? AND source_id NOT LIKE 'other_inc:%' AND target_id NOT LIKE 'other_exp:%' " +
             'ORDER BY amount DESC LIMIT ? OFFSET ?'
         )
           .bind(fy, lod, limit + 1, offset)
@@ -113,7 +113,8 @@ export default {
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
             'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
             'diet_member_id, house, source_pdf_name, source_pdf_url ' +
-            'FROM graph_nodes WHERE fiscal_year = ? AND (label LIKE ? OR party_name LIKE ? OR prefecture LIKE ?) ' +
+            "FROM graph_nodes WHERE fiscal_year = ? AND node_type NOT IN ('other_income', 'other_expense') " +
+            'AND (label LIKE ? OR party_name LIKE ? OR prefecture LIKE ?) ' +
             'ORDER BY total_volume DESC LIMIT ?'
         )
           .bind(fy, pattern, pattern, pattern, limit)
@@ -137,17 +138,36 @@ export default {
           .first();
 
         if (!nodeRow) {
-          return jsonResponse({ node: null, neighbors: [], edges: [] }, 404);
+          return jsonResponse({ node: null, neighbors: [], edges: [], other_income_amount: 0, other_expense_amount: 0 }, 404);
         }
 
         const edgesRes = await env.DB.prepare(
           'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url ' +
-            'FROM graph_edges WHERE fiscal_year = ? AND (source_id = ? OR target_id = ?) ' +
+            "FROM graph_edges WHERE fiscal_year = ? AND (source_id = ? OR target_id = ?) AND source_id NOT LIKE 'other_inc:%' AND target_id NOT LIKE 'other_exp:%' " +
             'ORDER BY amount DESC LIMIT 400'
         )
           .bind(fy, nodeId, nodeId)
           .all();
         const edges = (edgesRes.results || []) as Array<{ source_id: string; target_id: string }>;
+
+        const otherRes = await env.DB.prepare(
+          `SELECT source_id, target_id, amount
+           FROM graph_edges
+           WHERE fiscal_year = ?
+             AND ((target_id = ? AND source_id LIKE 'other_inc:%')
+               OR (source_id = ? AND target_id LIKE 'other_exp:%'))`
+        )
+          .bind(fy, nodeId, nodeId)
+          .all();
+        let otherIncomeAmount = 0;
+        let otherExpenseAmount = 0;
+        for (const row of (otherRes.results || []) as Array<{ source_id: string; target_id: string; amount: number }>) {
+          if (row.source_id.startsWith('other_inc:')) {
+            otherIncomeAmount += Number(row.amount) || 0;
+          } else if (row.target_id.startsWith('other_exp:')) {
+            otherExpenseAmount += Number(row.amount) || 0;
+          }
+        }
 
         const neighborIds = Array.from(
           new Set(
@@ -173,7 +193,13 @@ export default {
           if (nRes.results) neighbors.push(...nRes.results);
         }
 
-        return jsonResponse({ node: nodeRow, neighbors, edges });
+        return jsonResponse({
+          node: nodeRow,
+          neighbors,
+          edges,
+          other_income_amount: otherIncomeAmount,
+          other_expense_amount: otherExpenseAmount,
+        });
       }
 
       return jsonResponse({ error: 'Not Found' }, 404);

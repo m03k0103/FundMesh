@@ -12,6 +12,8 @@ interface DetailPopupProps {
   selectedEdge: GraphEdgeRow | null;
   getNodeById: (nodeId: string) => GraphNodeRow | undefined;
   neighborEdges: GraphEdgeRow[];
+  otherIncomeAmount?: number;
+  otherExpenseAmount?: number;
   isLoadingNeighbors: boolean;
   onClose: () => void;
   onFocusNode: (nodeId: string) => void;
@@ -22,6 +24,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   selectedEdge,
   getNodeById,
   neighborEdges,
+  otherIncomeAmount = 0,
+  otherExpenseAmount = 0,
   isLoadingNeighbors,
   onClose,
   onFocusNode,
@@ -178,6 +182,34 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
           <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_out)}</div>
         </div>
       </div>
+
+      {!isLoadingNeighbors && (otherIncomeAmount > 0 || otherExpenseAmount > 0) && (
+        <div
+          className="p-2.5 rounded-xl mb-3 text-xs space-y-1.5"
+          style={{ backgroundColor: 'var(--bg-subtle)' }}
+        >
+          <div className="font-bold text-[11px] opacity-85">その他収支（総括表との差額）</div>
+          {otherIncomeAmount > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px]" style={{ color: 'var(--income-color)' }}>
+                その他の収入
+              </span>
+              <span className="font-mono text-[11px] font-semibold">{formatYen(otherIncomeAmount)}</span>
+            </div>
+          )}
+          {otherExpenseAmount > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px]" style={{ color: 'var(--expense-color)' }}>
+                その他の支出
+              </span>
+              <span className="font-mono text-[11px] font-semibold">{formatYen(otherExpenseAmount)}</span>
+            </div>
+          )}
+          <div className="text-[10px] opacity-65 leading-snug">
+            ※ 5万円以下の少額寄附・会費・明細記載基準未満の支出など、個別明細と総括表の差額
+          </div>
+        </div>
+      )}
 
       {selectedNode.source_pdf_name && (
         <div className="flex items-center gap-1.5 text-[11px] opacity-85 mb-3 break-all">
