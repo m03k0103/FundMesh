@@ -4,7 +4,9 @@
 import os
 import sqlite3
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import export_from_giin
@@ -256,6 +258,30 @@ class ExportFromGiinTest(unittest.TestCase):
         ]
         cats = {e['category'] for e in print_edges}
         self.assertEqual(cats, {'政治活動費/寄附・交付金', '経常経費/事務所費'})
+
+    def test_resolve_giin_dir_priority(self):
+        expected_sibling = os.path.abspath(os.path.join(os.path.dirname(export_from_giin.BASE_DIR), 'Giin'))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(export_from_giin.resolve_giin_dir(), expected_sibling)
+
+        with tempfile.TemporaryDirectory() as env_dir, tempfile.TemporaryDirectory() as arg_dir:
+            with mock.patch.dict(os.environ, {'GIIN_DIR': env_dir}, clear=False):
+                self.assertEqual(export_from_giin.resolve_giin_dir(), os.path.abspath(env_dir))
+                self.assertEqual(export_from_giin.resolve_giin_dir(arg_dir), os.path.abspath(arg_dir))
+
+    def test_resolve_giin_paths_and_load_palette_from_giin_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            palette_file = os.path.join(tmpdir, 'party_colors.js')
+            with open(palette_file, 'w', encoding='utf-8') as f:
+                f.write('window.PARTY_COLOR_MAP = {"自民": "#112233", "立憲": "#445566"};\n')
+
+            with mock.patch.dict(os.environ, {'GIIN_DIR': tmpdir}, clear=False):
+                db_path, pal_path = export_from_giin.resolve_giin_paths()
+                self.assertEqual(db_path, os.path.join(os.path.abspath(tmpdir), 'data', 'political_funds_public.db'))
+                self.assertEqual(pal_path, os.path.abspath(palette_file))
+                colors = export_from_giin.load_giin_party_colors()
+                self.assertEqual(colors.get('自民'), '#112233')
+                self.assertEqual(colors.get('立憲'), '#445566')
 
 
 if __name__ == '__main__':

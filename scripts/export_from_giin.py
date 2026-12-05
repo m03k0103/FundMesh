@@ -15,17 +15,55 @@ import math
 import os
 import re
 import sqlite3
+import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-DEFAULT_GIIN_PUBLIC_DB = r'D:\dev\Giin\data\political_funds_public.db'
-DEFAULT_GIIN_PALETTE_JS = r'D:\dev\Giin\party_colors.js'
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
 
 
-def load_giin_party_colors(palette_path: str = DEFAULT_GIIN_PALETTE_JS) -> Dict[str, str]:
+def resolve_giin_dir(giin_dir: Optional[str] = None) -> str:
+    """Giin（または将来の独立データ基盤）参照元ディレクトリを解決する。
+
+    優先順: 引数 giin_dir -> 環境変数 GIIN_DIR -> 兄弟フォルダ ../Giin
+    """
+    if giin_dir and str(giin_dir).strip():
+        return os.path.abspath(os.path.expanduser(str(giin_dir).strip()))
+    env_dir = os.environ.get('GIIN_DIR', '').strip()
+    if env_dir:
+        return os.path.abspath(os.path.expanduser(env_dir))
+    return os.path.abspath(os.path.join(os.path.dirname(BASE_DIR), 'Giin'))
+
+
+def resolve_giin_paths(
+    giin_dir: Optional[str] = None,
+    db_path: Optional[str] = None,
+    palette_path: Optional[str] = None,
+) -> Tuple[str, str]:
+    """公開用 SQLite DB と party_colors.js のパスを解決する。"""
+    base = resolve_giin_dir(giin_dir)
+    resolved_db = (
+        os.path.abspath(os.path.expanduser(str(db_path).strip()))
+        if db_path and str(db_path).strip()
+        else os.path.join(base, 'data', 'political_funds_public.db')
+    )
+    resolved_palette = (
+        os.path.abspath(os.path.expanduser(str(palette_path).strip()))
+        if palette_path and str(palette_path).strip()
+        else os.path.join(base, 'party_colors.js')
+    )
+    return resolved_db, resolved_palette
+
+
+DEFAULT_GIIN_DIR = resolve_giin_dir()
+DEFAULT_GIIN_PUBLIC_DB, DEFAULT_GIIN_PALETTE_JS = resolve_giin_paths()
+
+
+def load_giin_party_colors(palette_path: Optional[str] = None) -> Dict[str, str]:
     """Giin の party_colors.js（唯一のカラーパレット定義）から政党色を引き継ぐ。"""
+    if palette_path is None:
+        _, palette_path = resolve_giin_paths()
     if not palette_path or not os.path.exists(palette_path):
         return {}
     try:
@@ -99,12 +137,13 @@ def build_graph_for_year(
     conn: sqlite3.Connection,
     fy: str,
     anonymize_individuals: bool = True,
+    palette_colors: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
     conn.row_factory = sqlite3.Row
 
     # Load formal party names and colors from parties table (fallback to PARTY_FORMAL_NAMES / PARTY_COLORS)
     formal_party_map = dict(PARTY_FORMAL_NAMES)
-    party_color_map = dict(PARTY_COLORS)
+    party_color_map = dict(palette_colors if palette_colors is not None else PARTY_COLORS)
     try:
         cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
         has_color = 'color_hex' in cols
@@ -858,20 +897,41 @@ def write_sql_batches(
 
 def main():
     parser = argparse.ArgumentParser(description='Giin公開DBからFundMesh D1用SQLバッチを生成')
-    parser.add_argument('--db', default=DEFAULT_GIIN_PUBLIC_DB, help='Giin公開SQLite DBパス')
+    parser.add_argument(
+        '--giin-dir',
+        default=None,
+        help='Giin（データ基盤）ディレクトリパス（未指定時は環境変数 GIIN_DIR または兄弟フォルダ ../Giin）',
+    )
+    parser.add_argument('--db', default=None, help='Giin公開SQLite DBパス（未指定時は <giin-dir>/data/political_funds_public.db）')
+    parser.add_argument('--palette', default=None, help='party_colors.js パス（未指定時は <giin-dir>/party_colors.js）')
     parser.add_argument('--target', choices=['local', 'public'], default='public', help='出力ターゲット (local=実名, public=全個人匿名)')
     parser.add_argument('--out-dir', default=None, help='SQLバッチ出力先ディレクトリ')
     parser.add_argument('--years', default='R7,R6', help='対象年度カンマ区切り')
     args = parser.parse_args()
 
+    db_path, palette_path = resolve_giin_paths(args.giin_dir, args.db, args.palette)
+    if not os.path.exists(db_path):
+        print(
+            f'[エラー] 公開DBが見つかりません: {db_path}\n'
+            '環境変数 GIIN_DIR、--giin-dir、または --db で正しいパスを指定してください。',
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    palette_colors = load_giin_party_colors(palette_path)
     anonymize_individuals = args.target == 'public'
     out_dir = args.out_dir or os.path.join(BASE_DIR, 'migrations', f'seed_batches_{args.target}')
 
-    conn = sqlite3.connect(args.db)
+    conn = sqlite3.connect(db_path)
     metas, all_nodes, all_edges = [], [], []
     try:
         for fy in [y.strip() for y in args.years.split(',') if y.strip()]:
-            meta, nodes, edges = build_graph_for_year(conn, fy, anonymize_individuals=anonymize_individuals)
+            meta, nodes, edges = build_graph_for_year(
+                conn,
+                fy,
+                anonymize_individuals=anonymize_individuals,
+                palette_colors=palette_colors,
+            )
             metas.append(meta)
             all_nodes.extend(nodes)
             all_edges.extend(edges)

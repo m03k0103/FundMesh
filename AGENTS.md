@@ -1,0 +1,63 @@
+# FundMesh プロジェクト固有開発ルール (AGENTS.md)
+
+本ドキュメントは、政治資金フローネットワーク可視化アプリ（`d:\dev\FundMesh`）において作業を行うすべての AI Agent に対する、**本プロジェクト固有の責務境界・外部連携契約および運用ルール**を定めたものです。
+
+> [!IMPORTANT]
+> **共通行動規範・開発運用ルールの遵守**:
+> コミュニケーション規範、Windows文字コード対策、**Implementation Plan の事前承認**、**コマンドの自律実行**、**Git ブランチ運用・即時リモート push**、**客観的表現の徹底**、**4段階 Design Quality Gate** 等の共通規範は、すべて [`GLOBAL_RULES.md`](file:///C:/Users/m03k0/.gemini/antigravity/rules/GLOBAL_RULES.md) を参照・遵守してください。
+
+---
+
+## 1. リポジトリの役割と親マスタードキュメント契約
+
+1. **リポジトリ責務（`[FM]` 専用）**
+   - 本リポジトリは **FundMesh**（React 19 + TypeScript + Sigma.js v3 + Cloudflare Workers / D1 による政治資金フロー可視化 Web アプリケーション）のみを管理します。
+   - 政治資金データ収集・OCR・名寄せパイプライン（`[DP]`）や国会議員属性ダッシュボード（`[GI]`）のコード・DB 生成ロジックは本リポジトリに含めません。
+
+2. **親マスタードキュメント（`Drops.md`）の一元管理**
+   - `[DP]`・`[GI]`・`[FM]` の 3 領域を横断する Track / Drop ロードマップおよび開発履歴の親マスターは [`D:\dev\Giin\Drops.md`](file:///d:/dev/Giin/Drops.md) で一元管理します。
+   - `[FM]` 領域で機能追加・仕様変更・計画着手または完了を行った際は、[`D:\dev\Giin\Drops.md`](file:///d:/dev/Giin/Drops.md) の該当 Track / Drop をあわせて更新してください。
+
+---
+
+## 2. `Giin`（データ基盤）とのインターフェース契約（片方向 SSoT）
+
+1. **参照対象（2 ファイル限定）**
+   - `FundMesh` が外部リポジトリ（`Giin` または将来の独立データ基盤リポジトリ）から参照するファイルは、以下の **2 ファイルのみ** に限定します：
+     1. `data/political_funds_public.db`（公開用 SQLite DB：詳細住所カラム物理除外済み）
+     2. `party_colors.js`（`window.PARTY_COLOR_MAP`：政党カラーパレットの Single Source of Truth）
+
+2. **参照パスの疎結合指定（`GIIN_DIR` 環境変数）**
+   - [`scripts/export_from_giin.py`](file:///d:/dev/FundMesh/scripts/export_from_giin.py) は、環境変数 `GIIN_DIR`（または CLI 引数 `--giin-dir`）でデータ参照元ディレクトリを指定できます。未設定時は兄弟ディレクトリ `../Giin` をデフォルト解決します（将来の 3 リポジトリ分離 `Track [Repo-Three-Way-Split]` に備えた疎結合契約）。
+   - 政党カラーを `FundMesh` 側に重複ハードコードしてはならず、常に `party_colors.js`（および公開 DB `parties.color_hex`）から引き継ぎます。
+
+---
+
+## 3. 個人情報保護およびローカル／公開分離規約
+
+1. **ローカル実名 / 公開版全個人匿名化の分離（`CR-FM-01`）**
+   - `npm run sync:giin:local`（`--target local` → `migrations/seed_batches_local/`）はローカル検証用として全個人を実名保持します。
+   - `npm run sync:giin` / `npm run sync:giin:public`（`--target public` → `migrations/seed_batches_public/`）は、100 万円以上寄附する個人および支出先個人（`indiv_exp:*`）を含め**全個人を匿名化**（`個人（<都道府県>・<職業>）` 等）します。
+
+2. **誤投入防止ガードと本番デプロイ制限**
+   - [`scripts/seed_d1.py`](file:///d:/dev/FundMesh/scripts/seed_d1.py) の `--remote` 実行時は `manifest.json` 検証により `anonymize_individuals: true` の公開バッチ以外のリモート投入を遮断します。
+   - 本番環境（Cloudflare Workers + リモート D1）へのシード投入・デプロイ（`seed_d1.py --remote`, `wrangler deploy`）は、ユーザーの明示的な指示があるまで実行してはなりません。
+
+---
+
+## 4. 開発・品質検証コマンド
+
+変更後は、目的に応じて以下の検証を実行しエラー 0 件を確認してください：
+
+```bash
+# データエクスポートスクリプト単体テスト
+python -m unittest scripts/test_export_from_giin.py -v
+
+# フロントエンド単体テスト (Vitest)
+npm test
+
+# TypeScript 型チェック + 本番ビルド
+npm run build
+```
+
+UI・フロントエンドを変更した場合は、[`Design.md`](file:///D:/dev/Orchestration/Design.md) に定められた 4 段階の Design Quality Gate（静的検査・単体テスト・実ブラウザ動作/テーマ確認・認知負荷レビュー）を遵守してください。

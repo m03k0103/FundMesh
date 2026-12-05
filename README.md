@@ -13,7 +13,7 @@
 
 ## 構成
 
-- `scripts/export_from_giin.py`: `D:\dev\Giin\data\political_funds_public.db` から `migrations/seed_batches/seed_*.sql` を生成（座標・LOD Tier 事前計算含む）。
+- `scripts/export_from_giin.py`: `D:\dev\Giin\data\political_funds_public.db` および `party_colors.js`（環境変数 `GIIN_DIR` または `--giin-dir` で参照元変更可・未指定時は `../Giin`）から `migrations/seed_batches_{local,public}/seed_*.sql` を生成（座標・LOD Tier 事前計算含む）。
 - `scripts/seed_d1.py`: `migrations/0001_init.sql` および全 SQL バッチをローカルまたは本番 D1 へ投入。
 - `worker/index.ts`: Cloudflare Worker API（`/api/meta`, `/api/graph`, `/api/search`, `/api/node/:id/neighbors`）＋ Static Assets SPA フォールバック。
 - `src/`: React 19 + TypeScript + Tailwind CSS v4 + Sigma.js フロントエンド。
@@ -22,7 +22,7 @@
 
 ```bash
 npm install
-npm run sync:giin          # Giin DB から SQL バッチを生成
+npm run sync:giin          # Giin DB から SQL バッチを生成 (必要時は GIIN_DIR=/path/to/Giin で指定可)
 npm run d1:seed:local      # ローカル D1 にスキーマ＋データを投入
 npm run build              # フロントエンドビルド
 npx wrangler dev --local --port 8788
