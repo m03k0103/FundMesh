@@ -3,11 +3,32 @@
 
 import argparse
 import glob
+import json
 import os
 import subprocess
 import sys
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def verify_remote_safe(batches_dir: str) -> None:
+    manifest_path = os.path.join(batches_dir, 'manifest.json')
+    if not os.path.exists(manifest_path):
+        print(
+            f'[ERROR] Refusing --remote seed: manifest.json not found in {batches_dir}. '
+            'Run "npm run sync:giin:public" first.',
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    with open(manifest_path, 'r', encoding='utf-8') as f:
+        manifest = json.load(f)
+    if manifest.get('target') != 'public' or manifest.get('anonymize_individuals') is not True:
+        print(
+            f'[ERROR] Refusing --remote seed: {batches_dir} is not an anonymized public export '
+            f'(target={manifest.get("target")}, anonymize_individuals={manifest.get("anonymize_individuals")}).',
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def run_wrangler_sql(db_name: str, sql_path: str, remote: bool):
@@ -28,19 +49,26 @@ def main():
     parser = argparse.ArgumentParser(description='Seed FundMesh Cloudflare D1 database')
     parser.add_argument('--db-name', default='fundmesh-db')
     parser.add_argument('--remote', action='store_true', help='リモート本番D1へ投入する')
+    parser.add_argument('--batches-dir', default=None, help='SQLバッチディレクトリ')
     parser.add_argument('--start-index', type=int, default=1, help='再開用バッチ番号 (1始まり)')
     parser.add_argument('--skip-init', action='store_true', help='0001_init.sql をスキップ')
     args = parser.parse_args()
 
     mode = 'REMOTE' if args.remote else 'LOCAL'
+    default_sub = 'seed_batches_public' if args.remote else 'seed_batches_local'
+    batches_dir = args.batches_dir or os.path.join(BASE_DIR, 'migrations', default_sub)
+
+    if args.remote:
+        verify_remote_safe(batches_dir)
+
     if not args.skip_init:
         init_sql = os.path.join(BASE_DIR, 'migrations', '0001_init.sql')
         print(f'[{mode}] Applying {os.path.basename(init_sql)}...')
         run_wrangler_sql(args.db_name, init_sql, args.remote)
 
-    batch_files = sorted(glob.glob(os.path.join(BASE_DIR, 'migrations', 'seed_batches', 'seed_*.sql')))
+    batch_files = sorted(glob.glob(os.path.join(batches_dir, 'seed_*.sql')))
     total = len(batch_files)
-    print(f'[{mode}] Seeding {total} SQL batches (starting at #{args.start_index})...')
+    print(f'[{mode}] Seeding {total} SQL batches from {batches_dir} (starting at #{args.start_index})...')
     for idx, bf in enumerate(batch_files, 1):
         if idx < args.start_index:
             continue

@@ -66,3 +66,26 @@ export function getEdgeSize(amount: number, type: EdgeType): number {
   if (amount <= 0) return 0.8;
   return Math.max(0.8, Math.min(5.0, Math.log10(Math.max(1000, amount)) - 2.4));
 }
+
+const PARTY_FORMAL_NAMES: Record<string, string> = {
+  自民: '自由民主党',
+  立憲: '立憲民主党',
+  維新: '日本維新の会',
+  国民: '国民民主党',
+  公明: '公明党',
+  参政: '参政党',
+  みらい: 'チームみらい',
+  共産: '日本共産党',
+  いのち: 'いのちの党（旧・れいわ新選組）',
+  社民: '社会民主党',
+  保守: '日本保守党',
+  中道: '中道改革連合',
+  民主改革の会: '民主改革の会',
+  沖縄: '沖縄の風',
+  無所属: '無所属',
+};
+
+export function getPartyFormalName(partyName: string): string {
+  const key = (partyName || '').trim();
+  return PARTY_FORMAL_NAMES[key] ?? key;
+}

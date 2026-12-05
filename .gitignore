@@ -7,5 +7,9 @@ tsconfig.tsbuildinfo
 *.log
 *.tmp
 migrations/seed_batches/
+migrations/seed_batches_local/
+migrations/seed_batches_public/
+__pycache__/
+*.pyc
 .server_pid
 .server_port

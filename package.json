@@ -12,7 +12,9 @@
     "test": "vitest run",
     "db:migrate:local": "wrangler d1 execute fundmesh-db --local --file=./migrations/0001_init.sql",
     "db:migrate:remote": "wrangler d1 execute fundmesh-db --remote --file=./migrations/0001_init.sql",
-    "sync:giin": "python -u scripts/export_from_giin.py"
+    "sync:giin": "python -u scripts/export_from_giin.py --target public",
+    "sync:giin:local": "python -u scripts/export_from_giin.py --target local",
+    "sync:giin:public": "python -u scripts/export_from_giin.py --target public"
   },
   "dependencies": {
     "graphology": "^0.26.0",
