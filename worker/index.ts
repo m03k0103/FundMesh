@@ -141,24 +141,34 @@ export default {
           return jsonResponse({ node: null, neighbors: [], edges: [], other_income_amount: 0, other_expense_amount: 0 }, 404);
         }
 
-        const edgesRes = await env.DB.prepare(
-          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url ' +
-            "FROM graph_edges WHERE fiscal_year = ? AND (source_id = ? OR target_id = ?) AND source_id NOT LIKE 'other_inc:%' AND target_id NOT LIKE 'other_exp:%' " +
-            'ORDER BY amount DESC LIMIT 400'
-        )
-          .bind(fy, nodeId, nodeId)
-          .all();
+        const [edgesRes, otherRes] = await Promise.all([
+          env.DB.prepare(
+            `SELECT * FROM (
+               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url
+               FROM graph_edges
+               WHERE fiscal_year = ? AND source_id = ? AND target_id NOT LIKE 'other_exp:%'
+               UNION ALL
+               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url
+               FROM graph_edges
+               WHERE fiscal_year = ? AND target_id = ? AND source_id NOT LIKE 'other_inc:%'
+             ) ORDER BY amount DESC LIMIT 400`
+          )
+            .bind(fy, nodeId, fy, nodeId)
+            .all(),
+          env.DB.prepare(
+            `SELECT source_id, target_id, amount
+             FROM graph_edges
+             WHERE fiscal_year = ? AND target_id = ? AND source_id LIKE 'other_inc:%'
+             UNION ALL
+             SELECT source_id, target_id, amount
+             FROM graph_edges
+             WHERE fiscal_year = ? AND source_id = ? AND target_id LIKE 'other_exp:%'`
+          )
+            .bind(fy, nodeId, fy, nodeId)
+            .all(),
+        ]);
         const edges = (edgesRes.results || []) as Array<{ source_id: string; target_id: string }>;
 
-        const otherRes = await env.DB.prepare(
-          `SELECT source_id, target_id, amount
-           FROM graph_edges
-           WHERE fiscal_year = ?
-             AND ((target_id = ? AND source_id LIKE 'other_inc:%')
-               OR (source_id = ? AND target_id LIKE 'other_exp:%'))`
-        )
-          .bind(fy, nodeId, nodeId)
-          .all();
         let otherIncomeAmount = 0;
         let otherExpenseAmount = 0;
         for (const row of (otherRes.results || []) as Array<{ source_id: string; target_id: string; amount: number }>) {
@@ -177,21 +187,24 @@ export default {
           )
         );
 
-        const neighbors: unknown[] = [];
-        // D1 parameter limit safety: query in chunks of 80
+        // D1 parameter limit safety: query chunks of 80 in parallel
+        const chunkPromises = [];
         for (let i = 0; i < neighborIds.length; i += 80) {
           const chunk = neighborIds.slice(i, i + 80);
           const placeholders = chunk.map(() => '?').join(',');
-          const nRes = await env.DB.prepare(
-            `SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size,
-                    total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation,
-                    diet_member_id, house, source_pdf_name, source_pdf_url
-             FROM graph_nodes WHERE fiscal_year = ? AND node_id IN (${placeholders})`
-          )
-            .bind(fy, ...chunk)
-            .all();
-          if (nRes.results) neighbors.push(...nRes.results);
+          chunkPromises.push(
+            env.DB.prepare(
+              `SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size,
+                      total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation,
+                      diet_member_id, house, source_pdf_name, source_pdf_url
+               FROM graph_nodes WHERE fiscal_year = ? AND node_id IN (${placeholders})`
+            )
+              .bind(fy, ...chunk)
+              .all()
+          );
         }
+        const chunkResults = await Promise.all(chunkPromises);
+        const neighbors: unknown[] = chunkResults.flatMap((r) => r.results || []);
 
         return jsonResponse({
           node: nodeRow,
