@@ -1,0 +1,144 @@
+import { describe, expect, it } from 'vitest';
+import {
+  filterSearchRows,
+  unpackCompactGraph,
+  unpackSearchIndex,
+  type CompactGraphPayload,
+  type CompactSearchPayload,
+} from '../api';
+
+describe('staticSnapshot helpers', () => {
+  it('unpacks compact graph node and edge tuples into typed row objects', () => {
+    const payload: CompactGraphPayload = {
+      fiscal_year: 'R7',
+      lod: 1,
+      node_cols: [
+        'fiscal_year',
+        'node_id',
+        'node_type',
+        'label',
+        'party_name',
+        'color',
+        'x',
+        'y',
+        'size',
+        'total_in',
+        'total_out',
+        'total_volume',
+        'lod_tier',
+        'org_category',
+        'prefecture',
+        'occupation',
+        'diet_member_id',
+        'house',
+        'source_pdf_name',
+        'source_pdf_url',
+      ],
+      nodes: [
+        [
+          'R7',
+          'org:1',
+          'organization',
+          '自由民主党本部',
+          '自民',
+          '#1E40AF',
+          10.5,
+          -20.25,
+          12.0,
+          1000,
+          500,
+          1500,
+          1,
+          '政党',
+          '東京都',
+          '',
+          '',
+          '',
+          '001.pdf',
+          'https://example.com/001.pdf',
+        ],
+      ],
+      edge_cols: [
+        'fiscal_year',
+        'edge_id',
+        'source_id',
+        'target_id',
+        'edge_type',
+        'amount',
+        'tx_count',
+        'lod_tier',
+        'category',
+        'source_pdf_name',
+        'source_pdf_url',
+      ],
+      edges: [
+        [
+          'R7',
+          'e:1',
+          'corp:1',
+          'org:1',
+          'income',
+          1000,
+          1,
+          1,
+          '法人寄附',
+          '001.pdf',
+          'https://example.com/001.pdf',
+        ],
+      ],
+    };
+
+    const result = unpackCompactGraph(payload);
+    expect(result.fiscal_year).toBe('R7');
+    expect(result.lod).toBe(1);
+    expect(result.nodes).toHaveLength(1);
+    expect(result.nodes[0].node_id).toBe('org:1');
+    expect(result.nodes[0].x).toBe(10.5);
+    expect(result.nodes[0].source_pdf_url).toBe('https://example.com/001.pdf');
+    expect(result.edges).toHaveLength(1);
+    expect(result.edges[0].edge_id).toBe('e:1');
+    expect(result.edges[0].amount).toBe(1000);
+  });
+
+  it('unpacks search index and filters 1-2 char Japanese queries preserving volume order and limit', () => {
+    const payload: CompactSearchPayload = {
+      fiscal_year: 'R7',
+      cols: [
+        'node_id',
+        'node_type',
+        'label',
+        'party_name',
+        'color',
+        'x',
+        'y',
+        'size',
+        'total_volume',
+        'lod_tier',
+        'prefecture',
+      ],
+      rows: [
+        ['pol:1', 'politician', '岸田 文雄', '自民', '#1E40AF', 1, 2, 10, 500_000_000, 1, '広島県'],
+        ['org:2', 'organization', '自由民主党東京都支部', '自民', '#1E40AF', 3, 4, 9, 300_000_000, 1, '東京都'],
+        ['corp:3', 'corp', '東京印刷株式会社', '', '#F59E0B', 5, 6, 4, 200_000, 3, '東京都'],
+        ['indiv:4', 'individual', '個人（東京都・会社員）', '', '#94A3B8', 7, 8, 3, 50_000, 3, '東京都'],
+      ],
+    };
+
+    const unpacked = unpackSearchIndex(payload);
+    expect(unpacked[0].fiscal_year).toBe('R7');
+    expect(unpacked[0].source_pdf_url).toBe('');
+    expect(unpacked[0].total_in).toBe(0);
+
+    // 2-char kanji query on label
+    expect(filterSearchRows(unpacked, '岸田', 15).map((r) => r.node_id)).toEqual(['pol:1']);
+
+    // 2-char kanji query matching party_name across multiple rows
+    expect(filterSearchRows(unpacked, '自民', 15).map((r) => r.node_id)).toEqual(['pol:1', 'org:2']);
+
+    // Prefecture match including Tier 3 nodes, respecting limit truncation
+    expect(filterSearchRows(unpacked, '東京', 2).map((r) => r.node_id)).toEqual(['org:2', 'corp:3']);
+
+    // Empty / whitespace query
+    expect(filterSearchRows(unpacked, '   ', 15)).toEqual([]);
+  });
+});

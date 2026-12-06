@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MultiDirectedGraph } from 'graphology';
 import type { FilterState, GraphEdgeRow, GraphNodeRow, MetaYear, ThemeMode } from './types/graph';
-import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors } from './lib/api';
+import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors, fetchStaticGraphTier } from './lib/api';
 import { getEdgeColor, getEdgeSize } from './lib/format';
 import { HeaderBar } from './components/HeaderBar';
 import { GraphStage } from './components/GraphStage';
@@ -58,7 +58,12 @@ export const App: React.FC = () => {
 
   // Helper: merge nodes & edges into Graphology DirectedGraph safely
   const mergeIntoGraph = useCallback(
-    (nodes: GraphNodeRow[], edges: GraphEdgeRow[], currentTheme: ThemeMode) => {
+    (
+      nodes: GraphNodeRow[],
+      edges: GraphEdgeRow[],
+      currentTheme: ThemeMode,
+      updateExistingNodes = false
+    ) => {
       const g = graphRef.current;
       let addedNodes = 0;
       for (const n of nodes) {
@@ -73,6 +78,11 @@ export const App: React.FC = () => {
             raw: n,
           });
           addedNodes += 1;
+        } else if (updateExistingNodes) {
+          g.setNodeAttribute(n.node_id, 'label', n.label);
+          g.setNodeAttribute(n.node_id, 'size', n.size);
+          g.setNodeAttribute(n.node_id, 'color', n.color);
+          g.setNodeAttribute(n.node_id, 'raw', n);
         }
       }
 
@@ -135,7 +145,7 @@ export const App: React.FC = () => {
     setLoadedStats({ nodes: 0, edges: 0, stage: '全体俯瞰 (Tier 1)', isLoading: true });
 
     const runProgressiveLoad = async () => {
-      const tiers = [
+      const tiers: Array<{ lod: 1 | 2; name: string }> = [
         { lod: 1, name: '全体俯瞰 (Tier 1)' },
         { lod: 2, name: '中詳細 (Tier 2)' },
       ];
@@ -143,6 +153,15 @@ export const App: React.FC = () => {
         for (const t of tiers) {
           if (controller.signal.aborted) return;
           setLoadedStats((prev) => ({ ...prev, stage: t.name, isLoading: true }));
+
+          const staticTier = await fetchStaticGraphTier(filters.fiscalYear, t.lod, controller.signal);
+          if (controller.signal.aborted) return;
+          if (staticTier) {
+            mergeIntoGraph(staticTier.nodes, staticTier.edges, theme);
+            await new Promise((r) => window.setTimeout(r, 30));
+            continue;
+          }
+
           let offset = 0;
           while (!controller.signal.aborted) {
             const chunk = await fetchGraphChunk(filters.fiscalYear, t.lod, offset, 3000, controller.signal);
@@ -217,7 +236,7 @@ export const App: React.FC = () => {
       .then((res) => {
         if (cancelled) return;
         const nodesToMerge = res.node ? [res.node, ...res.neighbors] : res.neighbors;
-        mergeIntoGraph(nodesToMerge, res.edges, theme);
+        mergeIntoGraph(nodesToMerge, res.edges, theme, true);
         setNeighborEdges(res.edges);
         setNeighborOtherAmounts({
           income: res.other_income_amount ?? 0,

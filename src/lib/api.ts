@@ -1,14 +1,134 @@
-import type { GraphChunkResponse, GraphNodeRow, MetaYear, NodeNeighborsResponse } from '../types/graph';
+import type {
+  GraphChunkResponse,
+  GraphEdgeRow,
+  GraphNodeRow,
+  MetaYear,
+  NodeNeighborsResponse,
+} from '../types/graph';
 
 export interface MetaResponse {
   years: MetaYear[];
   parties: Array<{ party_name: string; color: string; node_count: number; volume: number }>;
 }
 
+export interface CompactGraphPayload {
+  fiscal_year: string;
+  lod: number;
+  node_cols: string[];
+  nodes: unknown[][];
+  edge_cols: string[];
+  edges: unknown[][];
+}
+
+export interface CompactSearchPayload {
+  fiscal_year: string;
+  cols: string[];
+  rows: unknown[][];
+}
+
+function mapCompactRows<T>(
+  cols: string[],
+  rows: unknown[][],
+  defaults?: Partial<T>
+): T[] {
+  const result: T[] = new Array(rows.length);
+  const colLen = cols.length;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const obj: Record<string, unknown> = defaults ? { ...defaults } : {};
+    for (let c = 0; c < colLen; c++) {
+      obj[cols[c]] = row[c];
+    }
+    result[i] = obj as T;
+  }
+  return result;
+}
+
+export function unpackCompactGraph(payload: CompactGraphPayload): {
+  fiscal_year: string;
+  lod: number;
+  nodes: GraphNodeRow[];
+  edges: GraphEdgeRow[];
+} {
+  return {
+    fiscal_year: payload.fiscal_year,
+    lod: payload.lod,
+    nodes: mapCompactRows<GraphNodeRow>(payload.node_cols, payload.nodes),
+    edges: mapCompactRows<GraphEdgeRow>(payload.edge_cols, payload.edges),
+  };
+}
+
+export function unpackSearchIndex(payload: CompactSearchPayload): GraphNodeRow[] {
+  return mapCompactRows<GraphNodeRow>(payload.cols, payload.rows, {
+    fiscal_year: payload.fiscal_year,
+    total_in: 0,
+    total_out: 0,
+    org_category: '',
+    occupation: '',
+    diet_member_id: '',
+    house: '',
+    source_pdf_name: '',
+    source_pdf_url: '',
+  });
+}
+
+export function filterSearchRows(
+  rows: GraphNodeRow[],
+  q: string,
+  limit = 20
+): GraphNodeRow[] {
+  const trimmed = q.trim();
+  if (!trimmed || limit <= 0) return [];
+  const needle = trimmed.toLowerCase();
+  const hits: GraphNodeRow[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (
+      (r.label && r.label.toLowerCase().includes(needle)) ||
+      (r.party_name && r.party_name.toLowerCase().includes(needle)) ||
+      (r.prefecture && r.prefecture.toLowerCase().includes(needle))
+    ) {
+      hits.push(r);
+      if (hits.length >= limit) break;
+    }
+  }
+  return hits;
+}
+
+async function fetchStaticJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
+  try {
+    const res = await fetch(url, { signal });
+    if (!res.ok) return null;
+    // Guard against Wrangler SPA fallback returning 200 text/html for missing static assets
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) return null;
+    return (await res.json()) as T;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
 export async function fetchMeta(): Promise<MetaResponse> {
+  const staticMeta = await fetchStaticJson<MetaResponse>('/data/meta.json');
+  if (staticMeta) return staticMeta;
+
   const res = await fetch('/api/meta');
   if (!res.ok) throw new Error(`Failed to fetch /api/meta: ${res.status}`);
   return res.json();
+}
+
+export async function fetchStaticGraphTier(
+  year: string,
+  lod: 1 | 2,
+  signal?: AbortSignal
+): Promise<{ fiscal_year: string; lod: number; nodes: GraphNodeRow[]; edges: GraphEdgeRow[] } | null> {
+  const url = `/data/graph_${encodeURIComponent(year)}_t${lod}.json`;
+  const payload = await fetchStaticJson<CompactGraphPayload>(url, signal);
+  if (!payload || !Array.isArray(payload.node_cols) || !Array.isArray(payload.edge_cols)) {
+    return null;
+  }
+  return unpackCompactGraph(payload);
 }
 
 export async function fetchGraphChunk(
@@ -29,8 +149,41 @@ export async function fetchGraphChunk(
   return res.json();
 }
 
+const searchIndexCache = new Map<string, GraphNodeRow[]>();
+const searchIndexInflight = new Map<string, Promise<GraphNodeRow[] | null>>();
+
+export async function preloadSearchIndex(year: string): Promise<GraphNodeRow[] | null> {
+  const cached = searchIndexCache.get(year);
+  if (cached) return cached;
+
+  const inflight = searchIndexInflight.get(year);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
+    const url = `/data/search_${encodeURIComponent(year)}_all.json`;
+    const payload = await fetchStaticJson<CompactSearchPayload>(url);
+    if (!payload || !Array.isArray(payload.cols) || !Array.isArray(payload.rows)) {
+      return null;
+    }
+    const rows = unpackSearchIndex(payload);
+    searchIndexCache.set(year, rows);
+    return rows;
+  })().finally(() => {
+    searchIndexInflight.delete(year);
+  });
+
+  searchIndexInflight.set(year, promise);
+  return promise;
+}
+
 export async function searchNodes(year: string, q: string, limit = 20): Promise<GraphNodeRow[]> {
   if (!q.trim()) return [];
+
+  const staticRows = await preloadSearchIndex(year);
+  if (staticRows) {
+    return filterSearchRows(staticRows, q, limit);
+  }
+
   const params = new URLSearchParams({ year, q: q.trim(), limit: String(limit) });
   const res = await fetch(`/api/search?${params.toString()}`);
   if (!res.ok) return [];

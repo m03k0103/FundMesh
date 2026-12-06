@@ -895,8 +895,189 @@ def write_sql_batches(
     return files
 
 
+STATIC_NODE_COLS = [
+    'fiscal_year',
+    'node_id',
+    'node_type',
+    'label',
+    'party_name',
+    'color',
+    'x',
+    'y',
+    'size',
+    'total_in',
+    'total_out',
+    'total_volume',
+    'lod_tier',
+    'org_category',
+    'prefecture',
+    'occupation',
+    'diet_member_id',
+    'house',
+    'source_pdf_name',
+    'source_pdf_url',
+]
+
+STATIC_EDGE_COLS = [
+    'fiscal_year',
+    'edge_id',
+    'source_id',
+    'target_id',
+    'edge_type',
+    'amount',
+    'tx_count',
+    'lod_tier',
+    'category',
+    'source_pdf_name',
+    'source_pdf_url',
+]
+
+STATIC_SEARCH_COLS = [
+    'node_id',
+    'node_type',
+    'label',
+    'party_name',
+    'color',
+    'x',
+    'y',
+    'size',
+    'total_volume',
+    'lod_tier',
+    'prefecture',
+]
+
+
+def _atomic_write_json(path: str, payload: Any) -> int:
+    """UTF-8 JSONを一時ファイル経由でアトミックに書き出し、ファイルサイズ(bytes)を返す。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f'{path}.tmp'
+    with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(',', ':'))
+    os.replace(tmp_path, path)
+    return os.path.getsize(path)
+
+
+def write_static_snapshots(
+    metas: List[Dict[str, Any]],
+    all_nodes: List[Dict[str, Any]],
+    all_edges: List[Dict[str, Any]],
+    static_dir: str,
+    target: str,
+    anonymize_individuals: bool,
+) -> List[str]:
+    """Workers Static Assets 配信用のコンパクト JSON スナップショット群を出力する。"""
+    os.makedirs(static_dir, exist_ok=True)
+    for fn in os.listdir(static_dir):
+        if fn.endswith('.json') or fn.endswith('.json.tmp'):
+            os.remove(os.path.join(static_dir, fn))
+
+    written_files: List[Dict[str, Any]] = []
+    written_paths: List[str] = []
+
+    def emit_json(filename: str, payload: Any) -> None:
+        out_path = os.path.join(static_dir, filename)
+        size_bytes = _atomic_write_json(out_path, payload)
+        written_files.append({'name': filename, 'bytes': size_bytes})
+        written_paths.append(out_path)
+
+    # 1. meta.json (GET /api/meta 互換)
+    years_sorted = sorted(metas, key=lambda m: str(m['fiscal_year']), reverse=True)
+    party_agg: Dict[Tuple[str, str], List[int]] = {}
+    for n in all_nodes:
+        if n.get('node_type') == 'organization' and n.get('party_name'):
+            key = (str(n['party_name']), str(n.get('color', '#64748B')))
+            bucket = party_agg.get(key)
+            vol = int(n.get('total_volume') or 0)
+            if bucket is None:
+                party_agg[key] = [1, vol]
+            else:
+                bucket[0] += 1
+                bucket[1] += vol
+
+    parties_list = [
+        {
+            'party_name': pname,
+            'color': color,
+            'node_count': counts[0],
+            'volume': counts[1],
+        }
+        for (pname, color), counts in sorted(
+            party_agg.items(),
+            key=lambda kv: (-kv[1][1], kv[0][0]),
+        )
+    ]
+    emit_json('meta.json', {'years': years_sorted, 'parties': parties_list})
+
+    # Group by fiscal_year, excluding other_income / other_expense (CR-FM-08)
+    nodes_by_fy: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for n in all_nodes:
+        if n.get('node_type') in ('other_income', 'other_expense'):
+            continue
+        nodes_by_fy[str(n['fiscal_year'])].append(n)
+
+    edges_by_fy: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for e in all_edges:
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        if src.startswith('other_inc:') or tgt.startswith('other_exp:'):
+            continue
+        edges_by_fy[str(e['fiscal_year'])].append(e)
+
+    # 2. Per-year Tier 1 / Tier 2 graph snapshots + all-node search index
+    for m in years_sorted:
+        fy = str(m['fiscal_year'])
+        fy_nodes = nodes_by_fy.get(fy, [])
+        fy_edges = edges_by_fy.get(fy, [])
+
+        for lod in (1, 2):
+            tier_nodes = sorted(
+                (n for n in fy_nodes if int(n.get('lod_tier') or 3) == lod),
+                key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
+            )
+            tier_edges = sorted(
+                (e for e in fy_edges if int(e.get('lod_tier') or 3) == lod),
+                key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
+            )
+            emit_json(
+                f'graph_{fy}_t{lod}.json',
+                {
+                    'fiscal_year': fy,
+                    'lod': lod,
+                    'node_cols': STATIC_NODE_COLS,
+                    'nodes': [[n[c] for c in STATIC_NODE_COLS] for n in tier_nodes],
+                    'edge_cols': STATIC_EDGE_COLS,
+                    'edges': [[e[c] for c in STATIC_EDGE_COLS] for e in tier_edges],
+                },
+            )
+
+        all_sorted_nodes = sorted(
+            fy_nodes,
+            key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
+        )
+        emit_json(
+            f'search_{fy}_all.json',
+            {
+                'fiscal_year': fy,
+                'cols': STATIC_SEARCH_COLS,
+                'rows': [[n[c] for c in STATIC_SEARCH_COLS] for n in all_sorted_nodes],
+            },
+        )
+
+    # 3. manifest.json
+    emit_json(
+        'manifest.json',
+        {
+            'target': target,
+            'anonymize_individuals': anonymize_individuals,
+            'years': [str(m['fiscal_year']) for m in years_sorted],
+            'files': written_files,
+        },
+    )
+    return written_paths
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Giin公開DBからFundMesh D1用SQLバッチを生成')
+    parser = argparse.ArgumentParser(description='Giin公開DBからFundMesh D1用SQLバッチ・静的スナップショットを生成')
     parser.add_argument(
         '--giin-dir',
         default=None,
@@ -906,6 +1087,8 @@ def main():
     parser.add_argument('--palette', default=None, help='party_colors.js パス（未指定時は <giin-dir>/party_colors.js）')
     parser.add_argument('--target', choices=['local', 'public'], default='public', help='出力ターゲット (local=実名, public=全個人匿名)')
     parser.add_argument('--out-dir', default=None, help='SQLバッチ出力先ディレクトリ')
+    parser.add_argument('--static-dir', default=None, help='静的JSONスナップショット出力先ディレクトリ（未指定時は public/data）')
+    parser.add_argument('--static-only', action='store_true', help='SQLバッチを生成せず静的JSONスナップショットのみ出力する')
     parser.add_argument('--years', default='R7,R6', help='対象年度カンマ区切り')
     args = parser.parse_args()
 
@@ -921,6 +1104,7 @@ def main():
     palette_colors = load_giin_party_colors(palette_path)
     anonymize_individuals = args.target == 'public'
     out_dir = args.out_dir or os.path.join(BASE_DIR, 'migrations', f'seed_batches_{args.target}')
+    static_dir = args.static_dir or os.path.join(BASE_DIR, 'public', 'data')
 
     conn = sqlite3.connect(db_path)
     metas, all_nodes, all_edges = [], [], []
@@ -939,26 +1123,45 @@ def main():
     finally:
         conn.close()
 
-    files = write_sql_batches(metas, all_nodes, all_edges, out_dir)
-    manifest_path = os.path.join(out_dir, 'manifest.json')
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(
-            {
-                'target': args.target,
-                'anonymize_individuals': anonymize_individuals,
-                'years': [m['fiscal_year'] for m in metas],
-                'total_nodes': len(all_nodes),
-                'total_edges': len(all_edges),
-            },
-            f,
-            ensure_ascii=False,
-            indent=2,
-        )
+    sql_count = 0
+    if not args.static_only:
+        files = write_sql_batches(metas, all_nodes, all_edges, out_dir)
+        sql_count = len(files)
+        manifest_path = os.path.join(out_dir, 'manifest.json')
+        with open(manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(
+                {
+                    'target': args.target,
+                    'anonymize_individuals': anonymize_individuals,
+                    'years': [m['fiscal_year'] for m in metas],
+                    'total_nodes': len(all_nodes),
+                    'total_edges': len(all_edges),
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    static_files = write_static_snapshots(
+        metas,
+        all_nodes,
+        all_edges,
+        static_dir=static_dir,
+        target=args.target,
+        anonymize_individuals=anonymize_individuals,
+    )
+    total_static_bytes = sum(os.path.getsize(p) for p in static_files)
+
     summary_path = os.path.join(BASE_DIR, 'src', 'data', 'meta_summary.json')
     os.makedirs(os.path.dirname(summary_path), exist_ok=True)
     with open(summary_path, 'w', encoding='utf-8') as f:
         json.dump({'years': metas}, f, ensure_ascii=False, indent=2)
-    print(f'[完了] target={args.target}, anonymize_individuals={anonymize_individuals}, SQLバッチ={len(files)}ファイル ({out_dir}), total_nodes={len(all_nodes)}, total_edges={len(all_edges)}')
+    print(
+        f'[完了] target={args.target}, anonymize_individuals={anonymize_individuals}, '
+        f'SQLバッチ={sql_count}ファイル ({out_dir}), '
+        f'静的JSON={len(static_files)}ファイル / {total_static_bytes / 1024 / 1024:.2f} MB ({static_dir}), '
+        f'total_nodes={len(all_nodes)}, total_edges={len(all_edges)}'
+    )
 
 
 if __name__ == '__main__':

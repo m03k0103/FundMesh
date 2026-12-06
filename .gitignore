@@ -9,6 +9,7 @@ tsconfig.tsbuildinfo
 migrations/seed_batches/
 migrations/seed_batches_local/
 migrations/seed_batches_public/
+public/data/
 __pycache__/
 *.pyc
 .server_pid

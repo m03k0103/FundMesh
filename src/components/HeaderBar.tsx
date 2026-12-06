@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Search, Sun, Moon, Network, ExternalLink, X } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
-import { searchNodes } from '../lib/api';
+import { preloadSearchIndex, searchNodes } from '../lib/api';
 import { formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 
 interface HeaderBarProps {
@@ -92,7 +92,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onFocus={() => results.length > 0 && setOpen(true)}
+            onFocus={() => {
+              void preloadSearchIndex(filters.fiscalYear);
+              if (results.length > 0) setOpen(true);
+            }}
             placeholder="政党・議員・政治団体・法人を検索..."
             className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border outline-none focus:ring-2 focus:ring-blue-500/40"
             style={{

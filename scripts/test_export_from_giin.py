@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/export_from_giin.py (CR-FM-01..04)."""
 
+import json
 import os
 import sqlite3
 import sys
@@ -282,6 +283,93 @@ class ExportFromGiinTest(unittest.TestCase):
                 colors = export_from_giin.load_giin_party_colors()
                 self.assertEqual(colors.get('自民'), '#112233')
                 self.assertEqual(colors.get('立憲'), '#445566')
+
+    def test_write_static_snapshots_excludes_other_and_anonymizes_public(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Add synthetic other_income / other_expense items to verify CR-FM-08 filtering
+            nodes_with_other = list(self.nodes) + [
+                {
+                    **self.nodes[0],
+                    'node_id': 'other_inc:999',
+                    'node_type': 'other_income',
+                    'label': 'その他の収入 (test)',
+                    'lod_tier': 2,
+                },
+                {
+                    **self.nodes[0],
+                    'node_id': 'other_exp:999',
+                    'node_type': 'other_expense',
+                    'label': 'その他の支出 (test)',
+                    'lod_tier': 2,
+                },
+            ]
+            edges_with_other = list(self.edges) + [
+                {
+                    **self.edges[0],
+                    'edge_id': 'e_other_inc',
+                    'source_id': 'other_inc:999',
+                    'target_id': 'org:1',
+                    'lod_tier': 2,
+                },
+                {
+                    **self.edges[0],
+                    'edge_id': 'e_other_exp',
+                    'source_id': 'org:1',
+                    'target_id': 'other_exp:999',
+                    'lod_tier': 2,
+                },
+            ]
+            export_from_giin.write_static_snapshots(
+                [self.meta],
+                nodes_with_other,
+                edges_with_other,
+                static_dir=tmpdir,
+                target='public',
+                anonymize_individuals=True,
+            )
+
+            expected_files = {
+                'meta.json',
+                'graph_R7_t1.json',
+                'graph_R7_t2.json',
+                'search_R7_all.json',
+                'manifest.json',
+            }
+            self.assertEqual(set(os.listdir(tmpdir)), expected_files)
+
+            with open(os.path.join(tmpdir, 'manifest.json'), 'r', encoding='utf-8') as f:
+                manifest = json.load(f)
+            self.assertEqual(manifest['target'], 'public')
+            self.assertTrue(manifest['anonymize_individuals'])
+
+            with open(os.path.join(tmpdir, 'meta.json'), 'r', encoding='utf-8') as f:
+                meta_json = json.load(f)
+            self.assertEqual(len(meta_json['years']), 1)
+            self.assertGreaterEqual(len(meta_json['parties']), 1)
+
+            for fn in ('graph_R7_t1.json', 'graph_R7_t2.json'):
+                with open(os.path.join(tmpdir, fn), 'r', encoding='utf-8') as f:
+                    gjson = json.load(f)
+                nid_idx = gjson['node_cols'].index('node_id')
+                ntype_idx = gjson['node_cols'].index('node_type')
+                src_idx = gjson['edge_cols'].index('source_id')
+                tgt_idx = gjson['edge_cols'].index('target_id')
+                for row in gjson['nodes']:
+                    self.assertNotIn(row[ntype_idx], ('other_income', 'other_expense'))
+                    self.assertFalse(row[nid_idx].startswith('other_'))
+                for row in gjson['edges']:
+                    self.assertFalse(row[src_idx].startswith('other_inc:'))
+                    self.assertFalse(row[tgt_idx].startswith('other_exp:'))
+
+            with open(os.path.join(tmpdir, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
+                sjson = json.load(f)
+            label_idx = sjson['cols'].index('label')
+            s_ntype_idx = sjson['cols'].index('node_type')
+            all_labels = [row[label_idx] for row in sjson['rows']]
+            for row in sjson['rows']:
+                self.assertNotIn(row[s_ntype_idx], ('other_income', 'other_expense'))
+            for real_name in ('高橋 一郎', '秘密 太郎', '匿名 花子', '個人 講師'):
+                self.assertNotIn(real_name, all_labels)
 
 
 if __name__ == '__main__':
