@@ -701,19 +701,27 @@ def build_graph_for_year(
 
     # Place donors (Left), dual-role (Center), and recipients (Right) at amount-weighted centroid Y
     neighbor_orgs: Dict[str, List[Tuple[float, float, int]]] = defaultdict(list)
+    income_edge_count: Dict[str, int] = defaultdict(int)
+    expense_edge_count: Dict[str, int] = defaultdict(int)
     for e in edges.values():
-        if e['edge_type'] == 'income' and e['target_id'].startswith('org:'):
-            tgt = nodes[e['target_id']]
-            neighbor_orgs[e['source_id']].append((tgt['x'], tgt['y'], e['amount']))
-        elif e['edge_type'] == 'expense' and e['source_id'].startswith('org:'):
-            src = nodes[e['source_id']]
-            neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
+        if e['edge_type'] == 'income':
+            income_edge_count[e['source_id']] += 1
+            if e['target_id'].startswith('org:'):
+                tgt = nodes[e['target_id']]
+                neighbor_orgs[e['source_id']].append((tgt['x'], tgt['y'], e['amount']))
+        elif e['edge_type'] == 'expense':
+            expense_edge_count[e['target_id']] += 1
+            if e['source_id'].startswith('org:'):
+                src = nodes[e['source_id']]
+                neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
 
-    left_nodes: List[Dict[str, Any]] = []
+    left_single_nodes: List[Dict[str, Any]] = []
+    left_multi_nodes: List[Dict[str, Any]] = []
     center_nodes: List[Dict[str, Any]] = [
         n for n in nodes.values() if n['node_type'] in ('party', 'politician', 'organization')
     ]
-    right_nodes: List[Dict[str, Any]] = []
+    right_multi_nodes: List[Dict[str, Any]] = []
+    right_single_nodes: List[Dict[str, Any]] = []
 
     for nid, n in nodes.items():
         if n['node_type'] in ('party', 'politician', 'organization'):
@@ -734,12 +742,12 @@ def build_graph_for_year(
             n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
             n['x'] = round(-620.0 + math.cos(ang) * 35.0, 2)
             n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            left_nodes.append(n)
+            left_multi_nodes.append(n)
         elif n['node_type'] == 'other_expense':
             n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
             n['x'] = round(620.0 + math.cos(ang) * 35.0, 2)
             n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            right_nodes.append(n)
+            right_multi_nodes.append(n)
         else:
             if n['node_type'] == 'corp':
                 n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
@@ -750,15 +758,27 @@ def build_graph_for_year(
             is_pure_funder = (not is_political_org) and n['total_out'] > 0 and n['total_in'] == 0
             is_pure_recipient = (not is_political_org) and n['total_in'] > 0 and n['total_out'] == 0
             if is_pure_funder:
-                base_x = -1380.0 + vol_ratio * 600.0
-                n['x'] = round(max(-1550.0, min(-690.0, base_x + jitter_x)), 2)
-                n['y'] = round(cy + jitter_y, 2)
-                left_nodes.append(n)
+                if income_edge_count.get(nid, 0) == 1:
+                    base_x = -1950.0 + vol_ratio * 460.0
+                    n['x'] = round(max(-2050.0, min(-1380.0, base_x + jitter_x)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    left_single_nodes.append(n)
+                else:
+                    base_x = -1140.0 + vol_ratio * 340.0
+                    n['x'] = round(max(-1200.0, min(-690.0, base_x + jitter_x)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    left_multi_nodes.append(n)
             elif is_pure_recipient:
-                base_x = 1380.0 - vol_ratio * 600.0
-                n['x'] = round(max(690.0, min(1550.0, base_x + jitter_x)), 2)
-                n['y'] = round(cy + jitter_y, 2)
-                right_nodes.append(n)
+                if expense_edge_count.get(nid, 0) == 1:
+                    base_x = 1950.0 - vol_ratio * 460.0
+                    n['x'] = round(max(1380.0, min(2050.0, base_x + jitter_x)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    right_single_nodes.append(n)
+                else:
+                    base_x = 1140.0 - vol_ratio * 340.0
+                    n['x'] = round(max(690.0, min(1200.0, base_x + jitter_x)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    right_multi_nodes.append(n)
             else:
                 # Political orgs (even single-sided) and dual-role nodes stay in Center column
                 side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
@@ -811,9 +831,11 @@ def build_graph_for_year(
             nd['x'] = round(nd['x'], 2)
             nd['y'] = round(nd['y'], 2)
 
-    _resolve_overlaps(left_nodes, -1650.0, -530.0)
+    _resolve_overlaps(left_single_nodes, -2150.0, -1320.0)
+    _resolve_overlaps(left_multi_nodes, -1240.0, -530.0)
     _resolve_overlaps(center_nodes, -460.0, 460.0)
-    _resolve_overlaps(right_nodes, 530.0, 1650.0)
+    _resolve_overlaps(right_multi_nodes, 530.0, 1240.0)
+    _resolve_overlaps(right_single_nodes, 1320.0, 2150.0)
 
     meta = {
         'fiscal_year': fy,

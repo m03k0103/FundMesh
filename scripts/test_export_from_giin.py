@@ -379,6 +379,23 @@ class ExportFromGiinTest(unittest.TestCase):
         self.assertEqual(self.node_map['pol:10']['party_name'], '自民')
         self.assertEqual(self.node_map['party:自民']['party_name'], '自民')
 
+    def test_single_edge_donors_and_recipients_placed_outer(self):
+        # Single income edge donor placed outer left (<= -1320), multi-edge donor placed inner left
+        single_donor = self.node_map['corp:corp_funder']
+        multi_donor = self.node_map['indiv:indiv_over_1m']
+        self.assertLessEqual(single_donor['x'], -1320.0)
+        self.assertGreaterEqual(multi_donor['x'], -1240.0)
+        self.assertLessEqual(multi_donor['x'], -530.0)
+        self.assertLess(single_donor['x'], multi_donor['x'])
+
+        # Single expense edge recipient placed outer right (>= 1320), multi-edge recipient placed inner right
+        single_rec = next(n for n in self.nodes if n['label'] == '大阪印刷株式会社')
+        multi_rec = next(n for n in self.nodes if n['label'] == '株式会社印刷センター')
+        self.assertGreaterEqual(single_rec['x'], 1320.0)
+        self.assertGreaterEqual(multi_rec['x'], 530.0)
+        self.assertLessEqual(multi_rec['x'], 1240.0)
+        self.assertGreater(single_rec['x'], multi_rec['x'])
+
 
 if __name__ == '__main__':
     unittest.main()
