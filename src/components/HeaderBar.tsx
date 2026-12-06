@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Search, Sun, Moon, Network, ExternalLink, X } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
 import { preloadSearchIndex, searchNodes } from '../lib/api';
-import { formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
+import { formatPrefectureDisplay, formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 
 interface HeaderBarProps {
   years: MetaYear[];
@@ -147,7 +147,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                   <div className="text-[10px] opacity-70">
                     {getNodeTypeLabel(node.node_type)}
                     {node.party_name && node.node_type !== 'party' ? ` / ${getPartyFormalName(node.party_name)}` : ''}
-                    {node.prefecture ? ` / ${node.prefecture}` : ''}
+                    {node.prefecture ? ` / ${formatPrefectureDisplay(node.prefecture)}` : ''}
                   </div>
                 </div>
                 <span className="text-[11px] font-mono shrink-0 opacity-80">

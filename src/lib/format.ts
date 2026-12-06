@@ -89,3 +89,8 @@ export function getPartyFormalName(partyName: string): string {
   const key = (partyName || '').trim();
   return PARTY_FORMAL_NAMES[key] ?? key;
 }
+
+export function formatPrefectureDisplay(prefecture: string | null | undefined): string {
+  const trimmed = (prefecture || '').trim();
+  return trimmed === '総務省' ? '全国' : trimmed;
+}

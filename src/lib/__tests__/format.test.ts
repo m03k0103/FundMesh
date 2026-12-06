@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { formatYen, formatYenCompact, getEdgeColor, getEdgeSize, getNodeTypeLabel } from '../format';
+import {
+  formatPrefectureDisplay,
+  formatYen,
+  formatYenCompact,
+  getEdgeColor,
+  getEdgeSize,
+  getNodeTypeLabel,
+} from '../format';
 
 describe('FundMesh formatting helpers', () => {
   it('formats yen and compact yen cleanly', () => {
@@ -15,5 +22,11 @@ describe('FundMesh formatting helpers', () => {
     expect(getNodeTypeLabel('organization')).toBe('政治団体');
     expect(getEdgeColor('income', 'dark')).not.toBe(getEdgeColor('expense', 'dark'));
     expect(getEdgeSize(100_000_000, 'income')).toBeGreaterThan(getEdgeSize(10_000, 'income'));
+  });
+
+  it('formats prefecture display with 総務省 mapped to 全国', () => {
+    expect(formatPrefectureDisplay('総務省')).toBe('全国');
+    expect(formatPrefectureDisplay('神奈川県')).toBe('神奈川県');
+    expect(formatPrefectureDisplay('')).toBe('');
   });
 });

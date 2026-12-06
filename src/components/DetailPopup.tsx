@@ -1,7 +1,7 @@
 import React from 'react';
 import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink } from 'lucide-react';
 import type { GraphEdgeRow, GraphNodeRow } from '../types/graph';
-import { formatYen, getEdgeTypeLabel, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
+import { formatPrefectureDisplay, formatYen, getEdgeTypeLabel, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 
 function isSafeHttpUrl(url: string | undefined): url is string {
   return Boolean(url && /^https?:\/\//i.test(url));
@@ -138,7 +138,12 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
           </div>
           <h2 className="text-base font-bold mt-1 leading-snug break-words">{selectedNode.label}</h2>
           <div className="text-[11px] opacity-70 mt-0.5">
-            {[selectedNode.org_category, selectedNode.house, selectedNode.prefecture, selectedNode.occupation]
+            {[
+              selectedNode.org_category,
+              selectedNode.house,
+              formatPrefectureDisplay(selectedNode.prefecture),
+              selectedNode.occupation,
+            ]
               .filter(Boolean)
               .join(' / ')}
           </div>
@@ -165,52 +170,6 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
         </div>
       </div>
 
-      {/* Income / Expense KPI cards */}
-      <div className="grid grid-cols-2 gap-2 mb-3">
-        <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
-          <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--income-color)' }}>
-            <ArrowDownLeft className="w-3.5 h-3.5" />
-            <span>収入（IN）</span>
-          </div>
-          <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_in)}</div>
-        </div>
-        <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
-          <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--expense-color)' }}>
-            <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>支出（OUT）</span>
-          </div>
-          <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_out)}</div>
-        </div>
-      </div>
-
-      {!isLoadingNeighbors && (otherIncomeAmount > 0 || otherExpenseAmount > 0) && (
-        <div
-          className="p-2.5 rounded-xl mb-3 text-xs space-y-1.5"
-          style={{ backgroundColor: 'var(--bg-subtle)' }}
-        >
-          <div className="font-bold text-[11px] opacity-85">その他収支（総括表との差額）</div>
-          {otherIncomeAmount > 0 && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px]" style={{ color: 'var(--income-color)' }}>
-                その他の収入
-              </span>
-              <span className="font-mono text-[11px] font-semibold">{formatYen(otherIncomeAmount)}</span>
-            </div>
-          )}
-          {otherExpenseAmount > 0 && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px]" style={{ color: 'var(--expense-color)' }}>
-                その他の支出
-              </span>
-              <span className="font-mono text-[11px] font-semibold">{formatYen(otherExpenseAmount)}</span>
-            </div>
-          )}
-          <div className="text-[10px] opacity-65 leading-snug">
-            ※ 5万円以下の少額寄附・会費・明細記載基準未満の支出など、個別明細と総括表の差額
-          </div>
-        </div>
-      )}
-
       {selectedNode.source_pdf_name && (
         <div className="flex items-center gap-1.5 text-[11px] opacity-85 mb-3 break-all">
           <FileText className="w-3.5 h-3.5 shrink-0" />
@@ -230,6 +189,24 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
           )}
         </div>
       )}
+
+      {/* Income / Expense KPI cards */}
+      <div className="grid grid-cols-2 gap-2 mb-3">
+        <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+          <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--income-color)' }}>
+            <ArrowDownLeft className="w-3.5 h-3.5" />
+            <span>収入（IN）</span>
+          </div>
+          <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_in)}</div>
+        </div>
+        <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+          <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--expense-color)' }}>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+            <span>支出（OUT）</span>
+          </div>
+          <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_out)}</div>
+        </div>
+      </div>
 
       {isLoadingNeighbors ? (
         <div className="text-xs opacity-70 py-3 text-center">近傍の資金フローを取得中...</div>
@@ -296,6 +273,34 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             )}
           </div>
 
+          {(otherIncomeAmount > 0 || otherExpenseAmount > 0) && (
+            <div
+              className="p-2.5 rounded-xl text-xs space-y-1.5"
+              style={{ backgroundColor: 'var(--bg-subtle)' }}
+            >
+              <div className="font-bold text-[11px] opacity-85">その他収支（総括表との差額）</div>
+              {otherIncomeAmount > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px]" style={{ color: 'var(--income-color)' }}>
+                    その他の収入
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold">{formatYen(otherIncomeAmount)}</span>
+                </div>
+              )}
+              {otherExpenseAmount > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px]" style={{ color: 'var(--expense-color)' }}>
+                    その他の支出
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold">{formatYen(otherExpenseAmount)}</span>
+                </div>
+              )}
+              <div className="text-[10px] opacity-65 leading-snug">
+                ※ 5万円以下の少額寄附・会費・明細記載基準未満の支出など、個別明細と総括表の差額
+              </div>
+            </div>
+          )}
+
           {affiliations.length > 0 && (
             <div>
               <div className="font-bold text-[11px] mb-1.5 opacity-80">
@@ -326,9 +331,11 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
         </div>
       )}
 
-      <div className="mt-3 pt-2 border-t text-[10px] opacity-65" style={{ borderColor: 'var(--border-color)' }}>
-        ※ 個人情報保護のため個人の詳細住所は非公開（都道府県・職業のみ表示）。収支0円の団体は除外。
-      </div>
+      {selectedNode.node_type === 'individual' && (
+        <div className="mt-3 pt-2 border-t text-[10px] opacity-65" style={{ borderColor: 'var(--border-color)' }}>
+          ※ 個人情報保護のため個人の氏名・詳細住所は非公開（都道府県・職業のみ表示）。
+        </div>
+      )}
     </aside>
   );
 };

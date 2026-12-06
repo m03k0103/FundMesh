@@ -5,6 +5,7 @@ import type {
   MetaYear,
   NodeNeighborsResponse,
 } from '../types/graph';
+import { formatPrefectureDisplay } from './format';
 
 export interface MetaResponse {
   years: MetaYear[];
@@ -86,7 +87,8 @@ export function filterSearchRows(
     if (
       (r.label && r.label.toLowerCase().includes(needle)) ||
       (r.party_name && r.party_name.toLowerCase().includes(needle)) ||
-      (r.prefecture && r.prefecture.toLowerCase().includes(needle))
+      (r.prefecture && r.prefecture.toLowerCase().includes(needle)) ||
+      formatPrefectureDisplay(r.prefecture).toLowerCase().includes(needle)
     ) {
       hits.push(r);
       if (hits.length >= limit) break;
