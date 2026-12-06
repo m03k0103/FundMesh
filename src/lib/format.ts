@@ -62,9 +62,9 @@ export function getEdgeColor(type: EdgeType, theme: 'dark' | 'light'): string {
 }
 
 export function getEdgeSize(amount: number, type: EdgeType): number {
-  if (type === 'affiliation') return 0.9;
-  if (amount <= 0) return 0.8;
-  return Math.max(0.8, Math.min(5.0, Math.log10(Math.max(1000, amount)) - 2.4));
+  if (type === 'affiliation') return 0.5;
+  if (amount <= 0) return 0.3;
+  return Math.max(0.3, Math.min(1.2, 0.3 + (Math.log10(Math.max(1000, amount)) - 3) * 0.15));
 }
 
 const PARTY_FORMAL_NAMES: Record<string, string> = {

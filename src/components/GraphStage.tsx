@@ -201,7 +201,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
 
         const focusId = selId || hoverNodeRef.current;
         if (selEdge && edge === selEdge) {
-          res.size = Math.max((res.size as number) || 2, 3.8);
+          res.size = Math.max((res.size as number) || 0.8, 1.5);
           if (raw && raw.edge_type !== 'affiliation') {
             res.type = 'arrow';
           }
@@ -211,7 +211,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           const src = raw ? raw.source_id : graph.source(edge);
           const tgt = raw ? raw.target_id : graph.target(edge);
           if (src === focusId || tgt === focusId) {
-            res.size = Math.max((res.size as number) || 1.5, 2.2);
+            res.size = Math.max((res.size as number) || 0.6, 0.8);
             if (raw && raw.edge_type !== 'affiliation') {
               res.type = 'arrow';
             }

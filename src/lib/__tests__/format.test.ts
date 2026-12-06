@@ -22,6 +22,8 @@ describe('FundMesh formatting helpers', () => {
     expect(getNodeTypeLabel('organization')).toBe('政治団体');
     expect(getEdgeColor('income', 'dark')).not.toBe(getEdgeColor('expense', 'dark'));
     expect(getEdgeSize(100_000_000, 'income')).toBeGreaterThan(getEdgeSize(10_000, 'income'));
+    expect(getEdgeSize(1_000_000_000, 'income')).toBeLessThanOrEqual(1.2);
+    expect(getEdgeSize(10_000, 'expense')).toBeGreaterThanOrEqual(0.3);
   });
 
   it('formats prefecture display with 総務省 mapped to 全国', () => {
