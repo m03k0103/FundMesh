@@ -518,7 +518,7 @@ def build_graph_for_year(
                 dnid,
                 node_type=ntype,
                 label=display_label,
-                party_name=primary_party if ntype != 'individual' else '',
+                party_name='',
                 color=dcolor,
                 lod_tier=elod,
                 org_category=dtype,

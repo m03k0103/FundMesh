@@ -371,6 +371,14 @@ class ExportFromGiinTest(unittest.TestCase):
             for real_name in ('高橋 一郎', '秘密 太郎', '匿名 花子', '個人 講師'):
                 self.assertNotIn(real_name, all_labels)
 
+    def test_external_donors_do_not_inherit_recipient_party(self):
+        self.assertEqual(self.node_map['corp:corp_funder']['party_name'], '')
+        self.assertEqual(self.node_map['extorg:polorg_funder']['party_name'], '')
+        self.assertEqual(self.node_map['indiv:indiv_over_1m']['party_name'], '')
+        self.assertEqual(self.node_map['org:1']['party_name'], '自民')
+        self.assertEqual(self.node_map['pol:10']['party_name'], '自民')
+        self.assertEqual(self.node_map['party:自民']['party_name'], '自民')
+
 
 if __name__ == '__main__':
     unittest.main()
