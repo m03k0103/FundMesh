@@ -262,10 +262,16 @@ def build_graph_for_year(
         raise RuntimeError("[FAIL-FAST] Empty party_color_map in build_graph_for_year().")
     cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
     has_color = 'color_hex' in cols
-    select_cols = 'party_name, party_full_name, color_hex' if has_color else 'party_name, party_full_name'
+    full_col = 'official_name' if 'official_name' in cols else ('party_full_name' if 'party_full_name' in cols else None)
+    select_fields = ['party_name']
+    if full_col:
+        select_fields.append(f'{full_col} AS party_full_name')
+    if has_color:
+        select_fields.append('color_hex')
+    select_cols = ', '.join(select_fields)
     for pr in conn.execute(f'SELECT {select_cols} FROM parties').fetchall():
         short = (pr['party_name'] or '').strip()
-        full = (pr['party_full_name'] or '').strip()
+        full = (pr['party_full_name'] or '').strip() if full_col else ''
         if short and full:
             formal_party_map[short] = full
         if has_color:
