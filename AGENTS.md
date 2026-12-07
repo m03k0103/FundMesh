@@ -31,6 +31,10 @@
    - [`scripts/export_from_giin.py`](file:///d:/dev/FundMesh/scripts/export_from_giin.py) は、環境変数 `GIIN_DIR`（または CLI 引数 `--giin-dir`）でデータ参照元ディレクトリを指定できます。未設定時は兄弟ディレクトリ `../Giin` をデフォルト解決します（将来の 3 リポジトリ分離 `Track [Repo-Three-Way-Split]` に備えた疎結合契約）。
    - 政党カラーを `FundMesh` 側に重複ハードコードしてはならず、常に `party_colors.js`（および公開 DB `parties.color_hex`）から引き継ぎます。
 
+3. **ローカル起動時の `AbrGeocoder` 同時起動と Fail-Fast 原則（`CR-OQ-08` / Drop 63）**
+   - ローカル起動経路（[`start.bat`](file:///d:/dev/FundMesh/start.bat), `npm run dev`, `npm run preview`）は [`scripts/ensure_abr_server.py`](file:///d:/dev/FundMesh/scripts/ensure_abr_server.py) を通じて `Giin` 配下のデジタル庁 `AbrGeocoder` REST サーバー（Port `8013`）を同時起動・死活検証します。
+   - `AbrGeocoder`・`political_funds_public.db`（必須テーブル欠落含む）・`party_colors.js`・`seed_batches_*`（0バッチ含む）等の必須ローカルサービス・ファイルが不在または異常な場合は、ルールベースや空データへフォールバックせず即時エラー停止します。
+
 ---
 
 ## 3. 個人情報保護およびローカル／公開分離規約

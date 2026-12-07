@@ -94,6 +94,18 @@ def _create_mock_giin_db() -> sqlite3.Connection:
             source_pdf_name TEXT,
             org_source_pdf_name TEXT
         );
+        CREATE TABLE entities (
+            entity_id TEXT PRIMARY KEY,
+            entity_type TEXT,
+            canonical_name TEXT,
+            prefecture TEXT,
+            occupation TEXT,
+            merged_into_id TEXT
+        );
+        CREATE TABLE entity_id_aliases (
+            old_entity_id TEXT PRIMARY KEY,
+            new_entity_id TEXT
+        );
         '''
     )
 
@@ -611,6 +623,57 @@ class EntityIdUnificationTest(unittest.TestCase):
                 s = json.load(f)
             lbl_idx = s['cols'].index('label')
             self.assertNotIn('山田 実名', [row[lbl_idx] for row in s['rows']])
+
+
+class FailFastGuardsTest(unittest.TestCase):
+    def test_load_giin_party_colors_fails_fast_when_missing_or_invalid(self):
+        with self.assertRaises(FileNotFoundError):
+            export_from_giin.load_giin_party_colors('/nonexistent/party_colors.js')
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            bad_js = os.path.join(tmpd, 'party_colors.js')
+            with open(bad_js, 'w', encoding='utf-8') as f:
+                f.write('// invalid content without map\n')
+            with self.assertRaises(RuntimeError):
+                export_from_giin.load_giin_party_colors(bad_js)
+
+    def test_validate_giin_public_db_schema_fails_fast_on_missing_tables(self):
+        conn = sqlite3.connect(':memory:')
+        try:
+            conn.execute('CREATE TABLE reports (report_id INTEGER PRIMARY KEY)')
+            with self.assertRaises(RuntimeError) as ctx:
+                export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            self.assertIn('missing required table', str(ctx.exception))
+        finally:
+            conn.close()
+
+    def test_seed_d1_fails_fast_on_missing_or_empty_batches_dir(self):
+        import subprocess
+        seed_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seed_d1.py')
+        with tempfile.TemporaryDirectory() as tmpd:
+            # Missing batches dir
+            proc1 = subprocess.run(
+                [sys.executable, seed_script, '--batches-dir', os.path.join(tmpd, 'missing')],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            self.assertNotEqual(proc1.returncode, 0)
+
+            # Empty batches dir (0 seed_*.sql)
+            empty_dir = os.path.join(tmpd, 'empty_batches')
+            os.makedirs(empty_dir, exist_ok=True)
+            with open(os.path.join(empty_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
+                json.dump({'target': 'local', 'anonymize_individuals': False}, f)
+            proc2 = subprocess.run(
+                [sys.executable, seed_script, '--batches-dir', empty_dir],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            self.assertNotEqual(proc2.returncode, 0)
 
 
 if __name__ == '__main__':

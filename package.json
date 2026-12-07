@@ -4,9 +4,13 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "abr:ensure": "python scripts/ensure_abr_server.py",
+    "predev": "python scripts/ensure_abr_server.py",
     "dev": "vite",
+    "predev:worker": "python scripts/ensure_abr_server.py",
     "dev:worker": "wrangler dev",
     "build": "tsc -b && vite build",
+    "prepreview": "python scripts/ensure_abr_server.py",
     "preview": "wrangler dev --local",
     "deploy": "npm run build && wrangler deploy",
     "test": "vitest run",

@@ -36,7 +36,7 @@ PID_FILE = ROOT_DIR / ".server_pid"
 
 def is_http_alive(port: int, health_path: str = HEALTH_PATH, timeout: float = 1.0) -> bool:
     """指定ポートのサーバーが HTTP リクエストに応答可能かを判定"""
-    url = f"http://localhost:{port}{health_path}"
+    url = f"http://127.0.0.1:{port}{health_path}"
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -99,6 +99,20 @@ def main() -> None:
     print("  Local Server Starter (Workers + D1 + Assets)")
     print("=" * 64)
 
+    # 0. ABR ジオコーダーサーバーの必須同時起動 (Fail-Fast: 未稼働・起動失敗時は即時停止)
+    abr_ensurer = ROOT_DIR / "scripts" / "ensure_abr_server.py"
+    if not abr_ensurer.exists():
+        print(f"[エラー] 必須スクリプトが見つかりません: {abr_ensurer}", file=sys.stderr)
+        if not args.no_browser:
+            input("Enterキーを押して終了してください...")
+        sys.exit(1)
+    abr_proc = subprocess.run([sys.executable, str(abr_ensurer)], cwd=str(ROOT_DIR), check=False)
+    if abr_proc.returncode != 0:
+        print("[エラー] AbrGeocoder サーバーの起動または接続確認に失敗したため、FundMesh の起動を中止します。", file=sys.stderr)
+        if not args.no_browser:
+            input("Enterキーを押して終了してください...")
+        sys.exit(abr_proc.returncode)
+
     # 1. すでに稼働中かチェック (8012 または .server_port の保存ポート)
     active_port = None
     if is_http_alive(PRIMARY_PORT):
@@ -143,7 +157,10 @@ def main() -> None:
     # 4. バックグラウンドで npx wrangler dev --local を起動
     creation_flags = 0
     if sys.platform == "win32":
-        creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        creation_flags = (
+            subprocess.CREATE_NEW_PROCESS_GROUP
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
 
     npx_cmd = "npx.cmd" if sys.platform == "win32" else "npx"
     server_cmd = [
@@ -160,6 +177,7 @@ def main() -> None:
         proc = subprocess.Popen(
             server_cmd,
             cwd=str(ROOT_DIR),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=creation_flags,
@@ -167,7 +185,8 @@ def main() -> None:
         )
     except Exception as e:
         print(f"[エラー] サーバーの起動に失敗しました: {e}", file=sys.stderr)
-        input("Enterキーを押して終了してください...")
+        if not args.no_browser:
+            input("Enterキーを押して終了してください...")
         sys.exit(1)
 
     # 5. .server_port と .server_pid に保存
@@ -177,21 +196,33 @@ def main() -> None:
     except Exception as e:
         print(f"[警告] .server_port / .server_pid の記録に失敗しました: {e}", file=sys.stderr)
 
-    # 6. サーバー応答待機 (ヘルスチェック)
+    # 6. サーバー応答待機 (ヘルスチェック / Fail-Fast)
     print(f"[*] サーバーの応答を確認中 (ポート: {target_port})...")
     t0 = time.time()
     ready = False
-    while time.time() - t0 < 15.0:
+    while time.time() - t0 < 20.0:
+        if proc.poll() is not None:
+            print(f"[エラー] FundMesh サーバープロセスが異常終了しました (code={proc.returncode})。", file=sys.stderr)
+            if not args.no_browser:
+                input("Enterキーを押して終了してください...")
+            sys.exit(1)
         if is_http_alive(target_port):
             ready = True
             break
         time.sleep(0.3)
 
     url = f"http://localhost:{target_port}/"
-    if ready:
-        print(f"[*] サーバーが正常に起動しました (PID: {proc.pid}, Port: {target_port})")
-    else:
-        print("[!] 応答待機がタイムアウトしましたが、プロセスは実行中です。")
+    if not ready:
+        print(f"[エラー] ポート {target_port} での FundMesh サーバー応答待機がタイムアウトしました。", file=sys.stderr)
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            proc.terminate()
+        if not args.no_browser:
+            input("Enterキーを押して終了してください...")
+        sys.exit(1)
+
+    print(f"[*] サーバーが正常に起動しました (PID: {proc.pid}, Port: {target_port})")
 
     if not args.no_browser:
         print(f"[*] ブラウザを開きます: {url}")

@@ -61,13 +61,29 @@ def main():
     if args.remote:
         verify_remote_safe(batches_dir)
 
-    if not args.skip_init:
-        init_sql = os.path.join(BASE_DIR, 'migrations', '0001_init.sql')
-        print(f'[{mode}] Applying {os.path.basename(init_sql)}...')
-        run_wrangler_sql(args.db_name, init_sql, args.remote)
+    if not os.path.isdir(batches_dir):
+        print(f'[ERROR] Seed batches directory not found: {batches_dir}', file=sys.stderr)
+        sys.exit(1)
+
+    manifest_path = os.path.join(batches_dir, 'manifest.json')
+    if not os.path.exists(manifest_path):
+        print(f'[ERROR] Required manifest.json not found in {batches_dir}', file=sys.stderr)
+        sys.exit(1)
 
     batch_files = sorted(glob.glob(os.path.join(batches_dir, 'seed_*.sql')))
     total = len(batch_files)
+    if total == 0:
+        print(f'[ERROR] No seed_*.sql files found in {batches_dir}', file=sys.stderr)
+        sys.exit(1)
+
+    if not args.skip_init:
+        init_sql = os.path.join(BASE_DIR, 'migrations', '0001_init.sql')
+        if not os.path.exists(init_sql):
+            print(f'[ERROR] Required migration SQL not found: {init_sql}', file=sys.stderr)
+            sys.exit(1)
+        print(f'[{mode}] Applying {os.path.basename(init_sql)}...')
+        run_wrangler_sql(args.db_name, init_sql, args.remote)
+
     print(f'[{mode}] Seeding {total} SQL batches from {batches_dir} (starting at #{args.start_index})...')
     for idx, bf in enumerate(batch_files, 1):
         if idx < args.start_index:
