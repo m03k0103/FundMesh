@@ -20,12 +20,14 @@
 
 ## ローカル開発
 
+`start.bat`、`npm run dev`、`npm run preview` の実行時は、前段で [`scripts/ensure_abr_server.py`](file:///d:/dev/FundMesh/scripts/ensure_abr_server.py) が `Giin` 側のデジタル庁 `AbrGeocoder` REST サーバー（Port `8013`, `mt_town_all.csv.zip` 基盤）を同時起動・死活確認します（未構築・起動失敗時はフォールバックせず即時停止します）。
+
 ```bash
 npm install
 npm run sync:giin          # Giin DB から SQL バッチを生成 (必要時は GIIN_DIR=/path/to/Giin で指定可)
 npm run d1:seed:local      # ローカル D1 にスキーマ＋データを投入
 npm run build              # フロントエンドビルド
-npx wrangler dev --local --port 8788
+start.bat                  # AbrGeocoder (Port 8013) + FundMesh (Port 8012) を同時起動
 ```
 
 ## 本番デプロイ（Cloudflare Workers + D1）

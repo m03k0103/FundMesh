@@ -61,25 +61,58 @@ DEFAULT_GIIN_PUBLIC_DB, DEFAULT_GIIN_PALETTE_JS = resolve_giin_paths()
 
 
 def load_giin_party_colors(palette_path: Optional[str] = None) -> Dict[str, str]:
-    """Giin の party_colors.js（唯一のカラーパレット定義）から政党色を引き継ぐ。"""
+    """Giin の party_colors.js（唯一のカラーパレット定義）から政党色を引き継ぐ（不在・解析失敗時は即停止）。"""
     if palette_path is None:
         _, palette_path = resolve_giin_paths()
     if not palette_path or not os.path.exists(palette_path):
-        return {}
-    try:
-        with open(palette_path, 'r', encoding='utf-8') as f:
-            raw = f.read()
-        m = re.search(r'window\.PARTY_COLOR_MAP\s*=\s*(\{.*?\})\s*;', raw, re.DOTALL)
-        if m:
-            data = json.loads(m.group(1))
-            if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items()}
-    except Exception:
-        pass
-    return {}
+        raise FileNotFoundError(
+            f"[FAIL-FAST] Required party_colors.js not found: {palette_path}"
+        )
+    with open(palette_path, 'r', encoding='utf-8') as f:
+        raw = f.read()
+    m = re.search(r'window\.PARTY_COLOR_MAP\s*=\s*(\{.*?\})\s*;', raw, re.DOTALL)
+    if not m:
+        raise RuntimeError(
+            f"[FAIL-FAST] window.PARTY_COLOR_MAP not found in: {palette_path}"
+        )
+    data = json.loads(m.group(1))
+    if not isinstance(data, dict) or not data:
+        raise RuntimeError(
+            f"[FAIL-FAST] window.PARTY_COLOR_MAP is empty or invalid in: {palette_path}"
+        )
+    return {str(k): str(v) for k, v in data.items()}
 
 
 PARTY_COLORS: Dict[str, str] = load_giin_party_colors()
+
+
+REQUIRED_GIIN_TABLES: Tuple[str, ...] = (
+    'prefectures',
+    'parties',
+    'organizations',
+    'politicians',
+    'organization_politician_links',
+    'organization_party_links',
+    'reports',
+    'donors',
+    'income_details',
+    'expense_details',
+    'entities',
+    'entity_id_aliases',
+)
+
+
+def validate_giin_public_db_schema(conn: sqlite3.Connection) -> None:
+    """Verify all required tables exist in Giin public SQLite DB (Fail-Fast)."""
+    existing = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    missing = [t for t in REQUIRED_GIIN_TABLES if t not in existing]
+    if missing:
+        raise RuntimeError(
+            f"[FAIL-FAST] Giin public DB is missing required table(s): {', '.join(missing)}"
+        )
 
 FY_LABELS = {'R7': '令和7年', 'R6': '令和6年'}
 
@@ -220,27 +253,27 @@ def build_graph_for_year(
     palette_colors: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
     conn.row_factory = sqlite3.Row
+    validate_giin_public_db_schema(conn)
 
-    # Load formal party names and colors from parties table (fallback to PARTY_FORMAL_NAMES / PARTY_COLORS)
+    # Load formal party names and colors from parties table (SSoT party_colors.js merged with parties.color_hex)
     formal_party_map = dict(PARTY_FORMAL_NAMES)
     party_color_map = dict(palette_colors if palette_colors is not None else PARTY_COLORS)
-    try:
-        cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
-        has_color = 'color_hex' in cols
-        select_cols = 'party_name, party_full_name, color_hex' if has_color else 'party_name, party_full_name'
-        for pr in conn.execute(f'SELECT {select_cols} FROM parties').fetchall():
-            short = (pr['party_name'] or '').strip()
-            full = (pr['party_full_name'] or '').strip()
-            if short and full:
-                formal_party_map[short] = full
-            if has_color:
-                c_hex = (pr['color_hex'] or '').strip()
-                if short and c_hex:
-                    party_color_map[short] = c_hex
-                    if full:
-                        party_color_map[full] = c_hex
-    except sqlite3.OperationalError:
-        pass
+    if not party_color_map:
+        raise RuntimeError("[FAIL-FAST] Empty party_color_map in build_graph_for_year().")
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
+    has_color = 'color_hex' in cols
+    select_cols = 'party_name, party_full_name, color_hex' if has_color else 'party_name, party_full_name'
+    for pr in conn.execute(f'SELECT {select_cols} FROM parties').fetchall():
+        short = (pr['party_name'] or '').strip()
+        full = (pr['party_full_name'] or '').strip()
+        if short and full:
+            formal_party_map[short] = full
+        if has_color:
+            c_hex = (pr['color_hex'] or '').strip()
+            if short and c_hex:
+                party_color_map[short] = c_hex
+                if full:
+                    party_color_map[full] = c_hex
 
     def get_party_formal(short_name: str) -> str:
         s = (short_name or '').strip()
