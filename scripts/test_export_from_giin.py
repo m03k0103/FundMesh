@@ -397,5 +397,221 @@ class ExportFromGiinTest(unittest.TestCase):
         self.assertGreater(single_rec['x'], multi_rec['x'])
 
 
+def _create_entity_unified_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(':memory:')
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        '''
+        CREATE TABLE prefectures (pref_code TEXT PRIMARY KEY, pref_name TEXT);
+        CREATE TABLE parties (party_id INTEGER PRIMARY KEY, party_name TEXT, party_full_name TEXT);
+        CREATE TABLE entities (
+            entity_id TEXT PRIMARY KEY,
+            entity_type TEXT,
+            canonical_name TEXT,
+            prefecture TEXT,
+            occupation TEXT,
+            merged_into_id TEXT
+        );
+        CREATE TABLE entity_id_aliases (
+            old_entity_id TEXT PRIMARY KEY,
+            new_entity_id TEXT
+        );
+        CREATE TABLE organizations (
+            org_id INTEGER PRIMARY KEY,
+            org_name TEXT,
+            org_category TEXT,
+            pref_code TEXT,
+            source_pdf_name TEXT,
+            org_source_pdf_name TEXT,
+            entity_id TEXT
+        );
+        CREATE TABLE politicians (
+            politician_id INTEGER PRIMARY KEY,
+            diet_member_id TEXT,
+            name TEXT,
+            house TEXT,
+            party TEXT,
+            pref_code TEXT
+        );
+        CREATE TABLE organization_politician_links (org_id INTEGER, politician_id INTEGER);
+        CREATE TABLE organization_party_links (org_id INTEGER, party_id INTEGER);
+        CREATE TABLE reports (
+            report_id INTEGER PRIMARY KEY,
+            org_id INTEGER,
+            fiscal_year TEXT,
+            income_current_year INTEGER,
+            total_expense INTEGER,
+            source_pdf_name TEXT,
+            org_source_pdf_name TEXT,
+            pdf_url TEXT
+        );
+        CREATE TABLE donors (
+            donor_id INTEGER PRIMARY KEY,
+            donor_key TEXT,
+            donor_type TEXT,
+            occupation_raw TEXT,
+            entity_id TEXT
+        );
+        CREATE TABLE income_details (
+            income_id INTEGER PRIMARY KEY,
+            report_id INTEGER,
+            donor_id INTEGER,
+            donor_type TEXT,
+            payer_name TEXT,
+            payer_prefecture TEXT,
+            payer_occupation TEXT,
+            occupation_category TEXT,
+            amount INTEGER,
+            source_pdf_name TEXT,
+            org_source_pdf_name TEXT,
+            donor_entity_id TEXT
+        );
+        CREATE TABLE expense_details (
+            expense_id INTEGER PRIMARY KEY,
+            report_id INTEGER,
+            recipient_type TEXT,
+            recipient_org_id INTEGER,
+            payee_name TEXT,
+            payee_prefecture TEXT,
+            expense_group TEXT,
+            category TEXT,
+            is_other_aggregate INTEGER DEFAULT 0,
+            amount INTEGER,
+            source_pdf_name TEXT,
+            org_source_pdf_name TEXT,
+            payee_entity_id TEXT
+        );
+        '''
+    )
+    conn.executemany('INSERT INTO prefectures VALUES (?, ?)', [('13', '東京都'), ('27', '大阪府')])
+    conn.executemany('INSERT INTO parties VALUES (?, ?, ?)', [(1, '自民', '自由民主党'), (2, '維新', '日本維新の会')])
+    conn.executemany(
+        'INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?)',
+        [
+            ('U000000000001', 'unidentified_corp', 'テスト商事(株)', '東京都', '', '1234567890123'),
+            ('1234567890123', 'corporation', 'テスト商事株式会社', '東京都', '', ''),
+            ('D000000000001', 'political_org', '甲政治団体', '東京都', '', ''),
+            ('D000000000002', 'political_org', '乙政治団体', '大阪府', '', ''),
+            ('D000000000003', 'political_org', '丙政治団体', '東京都', '', ''),
+            ('P000000000099', 'individual', '山田 実名', '東京都', '弁護士', ''),
+        ],
+    )
+    conn.execute("INSERT INTO entity_id_aliases VALUES ('U000000000001', '1234567890123')")
+    conn.executemany(
+        'INSERT INTO organizations VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [
+            (1, '甲政治団体', '国会議員関係政治団体', '13', 'o1.pdf', 'o1.pdf', 'D000000000001'),
+            (2, '乙政治団体', '政党の支部', '27', 'o2.pdf', 'o2.pdf', 'D000000000002'),
+            (3, '丙政治団体', 'その他の政治団体', '13', 'o3.pdf', 'o3.pdf', 'D000000000003'),
+        ],
+    )
+    conn.executemany('INSERT INTO organization_party_links VALUES (?, ?)', [(1, 1), (2, 2), (3, 1)])
+    conn.executemany(
+        'INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (101, 1, 'R7', 2_000_000, 1_000_000, 'r1.pdf', 'r1.pdf', ''),
+            (102, 2, 'R7', 1_000_000, 500_000, 'r2.pdf', 'r2.pdf', ''),
+            (103, 3, 'R7', 500_000, 400_000, 'r3.pdf', 'r3.pdf', ''),
+        ],
+    )
+    conn.executemany(
+        'INSERT INTO donors VALUES (?, ?, ?, ?, ?)',
+        [
+            (1, 'corp_old', '法人その他の団体', '', 'U000000000001'),
+            (2, 'org2_donor', '政治団体', '', 'D000000000002'),
+            (3, 'indiv_99', '個人', '弁護士', 'P000000000099'),
+        ],
+    )
+    conn.executemany(
+        'INSERT INTO income_details VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            # Dual-role corporation (legacy U... resolved -> 1234567890123) donates to org:1
+            (1, 101, 1, '法人その他の団体', 'テスト商事(株)', '東京都', '', '', 1_000_000, 'r1.pdf', 'r1.pdf', 'U000000000001'),
+            # Reporting org:2 donates to org:1 -> connects org:2 -> org:1 directly
+            (2, 101, 2, '政治団体', '乙政治団体', '大阪府', '', '', 500_000, 'r1.pdf', 'r1.pdf', 'D000000000002'),
+            # Individual P000000000099 donates to org:1
+            (3, 101, 3, '個人', '山田 実名', '東京都', '弁護士', '専門職', 500_000, 'r1.pdf', 'r1.pdf', 'P000000000099'),
+        ],
+    )
+    conn.executemany(
+        'INSERT INTO expense_details VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            # Expense from org:2 to テスト商事株式会社 (1234567890123)
+            (1, 102, '法人その他の団体', None, 'テスト商事株式会社', '東京都', '経常経費', '事務所費', 0, 400_000, 'r2.pdf', 'r2.pdf', '1234567890123'),
+            # Expense from org:1: 600,000 itemized + 400,000 is_other_aggregate complement
+            (2, 101, '個人', None, '山田 実名', '東京都', '政治活動費', '調査研究費', 0, 600_000, 'r1.pdf', 'r1.pdf', 'P000000000099'),
+            (3, 101, 'その他集約', None, 'その他の人件費', '', '経常経費', '人件費', 1, 400_000, 'r1.pdf', 'r1.pdf', ''),
+            # Expense from org:3 to org:2 (recipient_org_id=None, matched by payee_entity_id='D000000000002')
+            (4, 103, '政治団体', None, '乙政治団体', '大阪府', '政治活動費', '寄附・交付金', 0, 300_000, 'r3.pdf', 'r3.pdf', 'D000000000002'),
+        ],
+    )
+    conn.commit()
+    return conn
+
+
+class EntityIdUnificationTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = _create_entity_unified_db()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_entity_id_unifies_dual_role_corporation_across_income_and_expense(self):
+        _meta, nodes, edges = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=True)
+        nmap = {n['node_id']: n for n in nodes}
+        self.assertIn('corp:1234567890123', nmap)
+        self.assertNotIn('corp:U000000000001', nmap)
+        corp = nmap['corp:1234567890123']
+        self.assertEqual(corp['label'], 'テスト商事株式会社')
+        self.assertEqual(corp['total_out'], 1_000_000)
+        self.assertEqual(corp['total_in'], 400_000)
+        self.assertEqual(corp['total_volume'], 1_400_000)
+        # Dual-role corporation placed in Center column (-460 <= x <= 460)
+        self.assertGreaterEqual(corp['x'], -460.0)
+        self.assertLessEqual(corp['x'], 460.0)
+        self.assertTrue(any(e['source_id'] == 'corp:1234567890123' and e['target_id'] == 'org:1' for e in edges))
+        self.assertTrue(any(e['source_id'] == 'org:2' and e['target_id'] == 'corp:1234567890123' for e in edges))
+
+    def test_entity_id_links_income_and_expense_to_active_org_directly(self):
+        _meta, nodes, edges = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=True)
+        nmap = {n['node_id']: n for n in nodes}
+        self.assertNotIn('extorg:D000000000002', nmap)
+        self.assertEqual(nmap['org:2']['total_in'], 1_000_000)
+        self.assertEqual(nmap['org:2']['total_out'], 500_000)
+        self.assertTrue(any(e['edge_type'] == 'income' and e['source_id'] == 'org:2' and e['target_id'] == 'org:1' for e in edges))
+        self.assertTrue(any(e['edge_type'] == 'expense' and e['source_id'] == 'org:3' and e['target_id'] == 'org:2' for e in edges))
+
+    def test_entity_id_unifies_individual_safely_in_public_and_local_modes(self):
+        _m_pub, pub_nodes, _e_pub = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=True)
+        pub_map = {n['node_id']: n for n in pub_nodes}
+        self.assertIn('indiv:P000000000099', pub_map)
+        self.assertEqual(pub_map['indiv:P000000000099']['total_out'], 500_000)
+        self.assertEqual(pub_map['indiv:P000000000099']['total_in'], 600_000)
+        self.assertEqual(pub_map['indiv:P000000000099']['label'], '個人（東京都・弁護士）')
+        self.assertNotIn('山田 実名', [n['label'] for n in pub_nodes])
+
+        _m_loc, loc_nodes, _e_loc = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=False)
+        loc_map = {n['node_id']: n for n in loc_nodes}
+        self.assertEqual(loc_map['indiv:P000000000099']['label'], '山田 実名')
+
+    def test_is_other_aggregate_excluded_from_itemized_exp_for_d1_other_exp(self):
+        meta, nodes, edges = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=True)
+        nmap = {n['node_id']: n for n in nodes}
+        self.assertIn('other_exp:1', nmap)
+        self.assertEqual(nmap['other_exp:1']['total_in'], 400_000)
+        self.assertTrue(any(e['source_id'] == 'org:1' and e['target_id'] == 'other_exp:1' and e['amount'] == 400_000 for e in edges))
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            export_from_giin.write_static_snapshots([meta], nodes, edges, static_dir=tmpd, target='public', anonymize_individuals=True)
+            with open(os.path.join(tmpd, 'graph_R7_t2.json'), 'r', encoding='utf-8') as f:
+                g2 = json.load(f)
+            nid_idx = g2['node_cols'].index('node_id')
+            self.assertNotIn('other_exp:1', [row[nid_idx] for row in g2['nodes']])
+            with open(os.path.join(tmpd, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
+                s = json.load(f)
+            lbl_idx = s['cols'].index('label')
+            self.assertNotIn('山田 実名', [row[lbl_idx] for row in s['rows']])
+
+
 if __name__ == '__main__':
     unittest.main()
