@@ -17,10 +17,17 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
+
+# 5-band layout X ranges (inter-band gap = 40, width allocated proportionally to node density)
+BAND_LEFT_SINGLE = (-1800.0, -1120.0)
+BAND_LEFT_MULTI = (-1080.0, -840.0)
+BAND_CENTER = (-800.0, 800.0)
+BAND_RIGHT_MULTI = (840.0, 1500.0)
+BAND_RIGHT_SINGLE = (1540.0, 3200.0)
 
 
 def resolve_giin_dir(giin_dir: Optional[str] = None) -> str:
@@ -244,6 +251,362 @@ def _classify_counterparty(
     if kind_hint == '政治団体' or (eid and (eid.startswith('D') or etype == 'political_org')):
         return 'political_org'
     return 'corp'
+
+
+def apply_five_band_layout(
+    nodes: Dict[str, Dict[str, Any]],
+    edges: Dict[str, Dict[str, Any]],
+    org_pol_map: Dict[int, List[Dict[str, Any]]],
+) -> None:
+    """5層X帯域・政党縦レーン配置と空間ハッシュ螺旋パッキングでノード座標とサイズを確定する。"""
+    PARTY_LANE_ORDER = ['自民', '維新', '国民', '立憲', '公明', '参政', '共産', 'いのち', '保守', '社民', 'みらい']
+    party_nodes = [n for n in nodes.values() if n['node_type'] == 'party']
+
+    def _party_sort_key(n: Dict[str, Any]) -> Tuple[int, int, int]:
+        pname = n['party_name'] or '無所属'
+        if pname in PARTY_LANE_ORDER:
+            return (0, PARTY_LANE_ORDER.index(pname), -n['total_volume'])
+        if pname in ('無所属', 'その他', ''):
+            return (2, 0, -n['total_volume'])
+        return (1, 0, -n['total_volume'])
+
+    party_nodes.sort(key=_party_sort_key)
+
+    pols_by_party: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for n in nodes.values():
+        if n['node_type'] == 'politician':
+            pols_by_party[n['party_name'] or '無所属'].append(n)
+
+    org_nodes = [n for n in nodes.values() if n['node_type'] == 'organization']
+    orgs_by_party_count: Dict[str, int] = defaultdict(int)
+    for on in org_nodes:
+        orgs_by_party_count[on['party_name'] or '無所属'] += 1
+
+    lane_gap = 90.0
+    lane_heights: List[float] = []
+    for pn in party_nodes:
+        pname = pn['party_name'] or '無所属'
+        cnt = len(pols_by_party.get(pname, [])) + orgs_by_party_count.get(pname, 0)
+        lane_heights.append(max(180.0, math.sqrt(cnt + 1) * 92.0))
+
+    total_h = sum(lane_heights) + lane_gap * max(0, len(party_nodes) - 1)
+    cur_top = total_h / 2.0
+    party_lanes: Dict[str, Tuple[float, float, float]] = {}  # party_name -> (center_y, y_min, y_max)
+    for pn, lh in zip(party_nodes, lane_heights):
+        y_max = cur_top
+        y_min = cur_top - lh
+        cy = (y_max + y_min) / 2.0
+        cur_top = y_min - lane_gap
+        pn['x'] = 0.0
+        pn['y'] = round(cy, 2)
+        pn['size'] = _log_size(pn['total_volume'], 14.0, 26.0, 3e9)
+        party_lanes[pn['party_name'] or '無所属'] = (cy, y_min, y_max)
+
+    # Place politicians within their party's vertical lane (Center column)
+    for pname, plist in pols_by_party.items():
+        plist.sort(key=lambda n: -n['total_volume'])
+        cy, y_min, y_max = party_lanes.get(pname, (0.0, -90.0, 90.0))
+        half_h = max(40.0, (y_max - y_min) * 0.44)
+        for idx, pn in enumerate(plist):
+            ang = idx * 2.399963229728653  # golden angle
+            frac = math.sqrt((idx + 1) / max(1, len(plist)))
+            pn['x'] = round(max(-480.0, min(480.0, math.cos(ang) * 450.0 * frac)), 2)
+            pn['y'] = round(max(y_min + 12.0, min(y_max - 12.0, cy + math.sin(ang) * half_h * frac)), 2)
+            pn['size'] = _log_size(pn['total_volume'], 6.5, 13.5, 5e8)
+
+    # Place organizations within their linked politician/party lane (Center column)
+    orgs_by_anchor: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for on in org_nodes:
+        try:
+            oid = int(str(on['node_id']).split(':', 1)[1])
+        except (IndexError, ValueError):
+            oid = None
+        pols = org_pol_map.get(oid, []) if oid is not None else []
+        anchor_id = f'pol:{pols[0]["politician_id"]}' if pols else f'party:{on["party_name"]}'
+        orgs_by_anchor[anchor_id].append(on)
+    for anchor_id, olist in orgs_by_anchor.items():
+        ax = nodes[anchor_id]['x'] if anchor_id in nodes else 0.0
+        ay = nodes[anchor_id]['y'] if anchor_id in nodes else 0.0
+        olist.sort(key=lambda n: -n['total_volume'])
+        for idx, on in enumerate(olist):
+            pname = on['party_name'] or '無所属'
+            _, y_min, y_max = party_lanes.get(pname, (ay, ay - 90.0, ay + 90.0))
+            r = 42.0 + 24.0 * math.sqrt(idx + 1)
+            ang = _stable_angle(on['node_id']) + idx * 2.399963229728653
+            on['x'] = round(max(-680.0, min(680.0, ax + math.cos(ang) * r)), 2)
+            on['y'] = round(max(y_min + 10.0, min(y_max - 10.0, ay + math.sin(ang) * min(r, (y_max - y_min) * 0.46))), 2)
+            on['size'] = _log_size(on['total_volume'], 5.0, 16.0, 5e8)
+
+    # Place donors (Left), dual-role (Center), and recipients (Right) at amount-weighted centroid Y
+    neighbor_orgs: Dict[str, List[Tuple[float, float, int]]] = defaultdict(list)
+    income_edge_count: Dict[str, int] = defaultdict(int)
+    expense_edge_count: Dict[str, int] = defaultdict(int)
+    for e in edges.values():
+        if e['edge_type'] == 'income':
+            income_edge_count[e['source_id']] += 1
+            if e['target_id'].startswith('org:') and e['target_id'] in nodes:
+                tgt = nodes[e['target_id']]
+                neighbor_orgs[e['source_id']].append((tgt['x'], tgt['y'], e['amount']))
+        elif e['edge_type'] == 'expense':
+            expense_edge_count[e['target_id']] += 1
+            if e['source_id'].startswith('org:') and e['source_id'] in nodes:
+                src = nodes[e['source_id']]
+                neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
+
+    left_single_nodes: List[Dict[str, Any]] = []
+    left_multi_nodes: List[Dict[str, Any]] = []
+    center_nodes: List[Dict[str, Any]] = [
+        n for n in nodes.values() if n['node_type'] in ('party', 'politician', 'organization')
+    ]
+    right_multi_nodes: List[Dict[str, Any]] = []
+    right_single_nodes: List[Dict[str, Any]] = []
+
+    for nid, n in nodes.items():
+        if n['node_type'] in ('party', 'politician', 'organization'):
+            continue
+        anchors = neighbor_orgs.get(nid, [])
+        if anchors:
+            w_tot = sum(max(1, a[2]) for a in anchors)
+            cy = sum(a[1] * max(1, a[2]) for a in anchors) / w_tot
+        else:
+            cy = 0.0
+
+        ang = _stable_angle(nid)
+        jitter_x = math.cos(ang) * 75.0
+        jitter_y = math.sin(ang) * 45.0
+        vol_ratio = min(1.0, math.log10(max(10_000, n['total_volume'])) / 9.0)  # 0..1
+
+        if n['node_type'] == 'other_income':
+            n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
+            n['x'] = round(-920.0 + math.cos(ang) * 30.0, 2)
+            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
+            left_multi_nodes.append(n)
+        elif n['node_type'] == 'other_expense':
+            n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
+            n['x'] = round(920.0 + math.cos(ang) * 30.0, 2)
+            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
+            right_multi_nodes.append(n)
+        else:
+            if n['node_type'] == 'corp':
+                n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
+            else:
+                n['size'] = _log_size(n['total_volume'], 2.0, 5.5, 1e7)
+
+            is_political_org = (n.get('org_category') or '') == '政治団体'
+            is_pure_funder = (not is_political_org) and n['total_out'] > 0 and n['total_in'] == 0
+            is_pure_recipient = (not is_political_org) and n['total_in'] > 0 and n['total_out'] == 0
+            if is_pure_funder:
+                if income_edge_count.get(nid, 0) == 1:
+                    base_x = -1720.0 + vol_ratio * 520.0
+                    n['x'] = round(max(-1760.0, min(-1160.0, base_x + jitter_x)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    left_single_nodes.append(n)
+                else:
+                    base_x = -1040.0 + vol_ratio * 160.0
+                    n['x'] = round(max(-1060.0, min(-860.0, base_x + jitter_x * 0.45)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    left_multi_nodes.append(n)
+            elif is_pure_recipient:
+                if expense_edge_count.get(nid, 0) == 1:
+                    base_x = 3100.0 - vol_ratio * 1450.0
+                    n['x'] = round(max(1580.0, min(3160.0, base_x + jitter_x * 1.6)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    right_single_nodes.append(n)
+                else:
+                    base_x = 1440.0 - vol_ratio * 540.0
+                    n['x'] = round(max(860.0, min(1480.0, base_x + jitter_x)), 2)
+                    n['y'] = round(cy + jitter_y, 2)
+                    right_multi_nodes.append(n)
+            else:
+                # Political orgs (even single-sided) and dual-role nodes stay in Center column
+                side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
+                base_cx = 590.0 if is_political_org else 680.0
+                n['x'] = round(side * (base_cx + abs(math.cos(ang)) * 85.0), 2)
+                n['y'] = round(cy + jitter_y * 0.6, 2)
+                center_nodes.append(n)
+
+    def _pack_non_overlapping(
+        col_nodes: List[Dict[str, Any]],
+        min_x: float,
+        max_x: float,
+        y_bounds_fn: Optional[Callable[[Dict[str, Any]], Optional[Tuple[float, float]]]] = None,
+    ) -> None:
+        """Tier1-2は空間ハッシュ非重なり配置(34x34セル・O(1))、Tier3は軽量セル密度分散(16回探索・O(1))で高速配置する。"""
+        if not col_nodes:
+            return
+        cell_size = 34.0  # >= max non-party min_d (16 + 16 + 1.5 = 33.5) so 3x3 check is exact
+        pad = 1.5
+        t3_cell = 16.0
+        floor = math.floor
+        cos = math.cos
+        sin = math.sin
+        sqrt = math.sqrt
+        golden = 2.399963229728653
+
+        t12_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) in (1, 2)]
+        t3_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) not in (1, 2)]
+        t12_nodes.sort(key=lambda nd: (-int(nd.get('total_volume') or 0), str(nd['node_id'])))
+        t3_nodes.sort(key=lambda nd: (-int(nd.get('total_volume') or 0), str(nd['node_id'])))
+
+        grid: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = defaultdict(list)
+        large_nodes: List[Tuple[float, float, float]] = []  # r > 16 (party hubs only)
+        t3_cell_count: Dict[Tuple[int, int], int] = defaultdict(int)
+
+        # Pass 1: Strict non-overlapping packing for Tier 1-2 nodes
+        for nd in t12_nodes:
+            r = max(2.0, float(nd['size']))
+            if nd['node_type'] == 'party':
+                cx = max(min_x + r, min(max_x - r, float(nd['x'])))
+                cy = float(nd['y'])
+                large_nodes.append((cx, cy, r))
+                t3_cell_count[(int(floor(cx / t3_cell)), int(floor(cy / t3_cell)))] += 2
+                nd['x'] = round(cx, 2)
+                nd['y'] = round(cy, 2)
+                continue
+
+            x_lo = min_x + r
+            x_hi = max_x - r
+            if x_lo > x_hi:
+                x_lo = x_hi = 0.5 * (min_x + max_x)
+
+            yb = y_bounds_fn(nd) if y_bounds_fn else None
+            y_lo = yb[0] + r if yb else None
+            y_hi = yb[1] - r if yb else None
+            if y_lo is not None and y_hi is not None and y_lo > y_hi:
+                mid_y = 0.5 * (yb[0] + yb[1])
+                y_lo = y_hi = mid_y
+
+            x0 = max(x_lo, min(x_hi, float(nd['x'])))
+            y0 = float(nd['y'])
+            if y_lo is not None and y_hi is not None:
+                y0 = max(y_lo, min(y_hi, y0))
+
+            step = max(r * 1.8, 12.0)
+            max_probes = 1400
+            strict_y_limit = 350
+
+            best_x, best_y = x0, y0
+            best_ov = 10 ** 9
+            base_ang = _stable_angle(nd['node_id'])
+
+            for k in range(max_probes + 1):
+                if k == 0:
+                    cx, cy = x0, y0
+                else:
+                    rad = step * sqrt(k) if k <= 500 else step * sqrt(500) + (k - 500) * 1.8
+                    ang = base_ang + k * golden
+                    cx = max(x_lo, min(x_hi, x0 + cos(ang) * rad))
+                    cy = y0 + sin(ang) * rad
+                    if y_lo is not None and y_hi is not None:
+                        if k <= strict_y_limit:
+                            cy = max(y_lo, min(y_hi, cy))
+                        else:
+                            slack = min(80.0, (k - strict_y_limit) * 0.15)
+                            cy = max(y_lo - slack, min(y_hi + slack, cy))
+
+                ov = 0
+                for px, py, pr in large_nodes:
+                    dx = cx - px
+                    dy = cy - py
+                    min_d = r + pr + pad
+                    if dx * dx + dy * dy < min_d * min_d:
+                        ov += 1
+                        if ov >= best_ov:
+                            break
+
+                if ov < best_ov:
+                    gx = int(floor(cx / cell_size))
+                    gy = int(floor(cy / cell_size))
+                    for dgx in (-1, 0, 1):
+                        for dgy in (-1, 0, 1):
+                            bucket = grid.get((gx + dgx, gy + dgy))
+                            if not bucket:
+                                continue
+                            for px, py, pr in bucket:
+                                dx = cx - px
+                                dy = cy - py
+                                min_d = r + pr + pad
+                                if dx * dx + dy * dy < min_d * min_d:
+                                    ov += 1
+                                    if ov >= best_ov:
+                                        break
+                            if ov >= best_ov:
+                                break
+                        if ov >= best_ov:
+                            break
+
+                if ov < best_ov:
+                    best_ov = ov
+                    best_x, best_y = cx, cy
+                    if ov == 0:
+                        break
+
+            if r > 16.0:
+                large_nodes.append((best_x, best_y, r))
+            else:
+                grid[(int(floor(best_x / cell_size)), int(floor(best_y / cell_size)))].append((best_x, best_y, r))
+            t3_cell_count[(int(floor(best_x / t3_cell)), int(floor(best_y / t3_cell)))] += 2
+            nd['x'] = round(best_x, 2)
+            nd['y'] = round(best_y, 2)
+
+        # Pass 2: Fast O(1) cell-density spreading for Tier 3 nodes (does not displace Tier 1-2)
+        for nd in t3_nodes:
+            r = max(2.0, float(nd['size']))
+            x_lo = min_x + r
+            x_hi = max_x - r
+            if x_lo > x_hi:
+                x_lo = x_hi = 0.5 * (min_x + max_x)
+
+            yb = y_bounds_fn(nd) if y_bounds_fn else None
+            y_lo = yb[0] + r if yb else None
+            y_hi = yb[1] - r if yb else None
+            if y_lo is not None and y_hi is not None and y_lo > y_hi:
+                mid_y = 0.5 * (yb[0] + yb[1])
+                y_lo = y_hi = mid_y
+
+            x0 = max(x_lo, min(x_hi, float(nd['x'])))
+            y0 = float(nd['y'])
+            if y_lo is not None and y_hi is not None:
+                y0 = max(y_lo, min(y_hi, y0))
+
+            best_x, best_y = x0, y0
+            best_cnt = 10 ** 9
+            base_ang = _stable_angle(nd['node_id'])
+
+            for k in range(17):
+                if k == 0:
+                    cx, cy = x0, y0
+                else:
+                    rad = 18.0 * sqrt(k)
+                    ang = base_ang + k * golden
+                    cx = max(x_lo, min(x_hi, x0 + cos(ang) * rad))
+                    cy = y0 + sin(ang) * rad
+                    if y_lo is not None and y_hi is not None:
+                        cy = max(y_lo, min(y_hi, cy))
+                cnt = t3_cell_count.get((int(floor(cx / t3_cell)), int(floor(cy / t3_cell))), 0)
+                if cnt < best_cnt:
+                    best_cnt = cnt
+                    best_x, best_y = cx, cy
+                    if cnt == 0:
+                        break
+
+            t3_cell_count[(int(floor(best_x / t3_cell)), int(floor(best_y / t3_cell)))] += 1
+            nd['x'] = round(best_x, 2)
+            nd['y'] = round(best_y, 2)
+
+    def _center_y_bounds(nd: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+        if nd['node_type'] in ('party', 'politician', 'organization'):
+            pname = nd['party_name'] or '無所属'
+            lane = party_lanes.get(pname)
+            if lane:
+                return (lane[1] + 6.0, lane[2] - 6.0)
+        return None
+
+    _pack_non_overlapping(left_single_nodes, BAND_LEFT_SINGLE[0], BAND_LEFT_SINGLE[1])
+    _pack_non_overlapping(left_multi_nodes, BAND_LEFT_MULTI[0], BAND_LEFT_MULTI[1])
+    _pack_non_overlapping(center_nodes, BAND_CENTER[0], BAND_CENTER[1], y_bounds_fn=_center_y_bounds)
+    _pack_non_overlapping(right_multi_nodes, BAND_RIGHT_MULTI[0], BAND_RIGHT_MULTI[1])
+    _pack_non_overlapping(right_single_nodes, BAND_RIGHT_SINGLE[0], BAND_RIGHT_SINGLE[1])
 
 
 def build_graph_for_year(
@@ -823,218 +1186,8 @@ def build_graph_for_year(
             nodes[oex_nid]['total_volume'] = rem_exp
             add_edge(org_nid, oex_nid, 'expense', rem_exp, 1, 2, 'その他の支出', om['src_pdf'], om['src_pdf_url'])
 
-    # 5. Precompute 3-column + vertical party lane coordinates (CR-FM-02, CR-FM-03, CR-FM-04)
-    PARTY_LANE_ORDER = ['自民', '維新', '国民', '立憲', '公明', '参政', '共産', 'いのち', '保守', '社民', 'みらい']
-    party_nodes = [n for n in nodes.values() if n['node_type'] == 'party']
-
-    def _party_sort_key(n: Dict[str, Any]) -> Tuple[int, int, int]:
-        pname = n['party_name'] or '無所属'
-        if pname in PARTY_LANE_ORDER:
-            return (0, PARTY_LANE_ORDER.index(pname), -n['total_volume'])
-        if pname in ('無所属', 'その他', ''):
-            return (2, 0, -n['total_volume'])
-        return (1, 0, -n['total_volume'])
-
-    party_nodes.sort(key=_party_sort_key)
-
-    pols_by_party: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for n in nodes.values():
-        if n['node_type'] == 'politician':
-            pols_by_party[n['party_name'] or '無所属'].append(n)
-
-    orgs_by_party_count: Dict[str, int] = defaultdict(int)
-    for oid in active_orgs:
-        orgs_by_party_count[nodes[f'org:{oid}']['party_name'] or '無所属'] += 1
-
-    lane_gap = 70.0
-    lane_heights: List[float] = []
-    for pn in party_nodes:
-        pname = pn['party_name'] or '無所属'
-        cnt = len(pols_by_party.get(pname, [])) + orgs_by_party_count.get(pname, 0)
-        lane_heights.append(max(160.0, math.sqrt(cnt + 1) * 58.0))
-
-    total_h = sum(lane_heights) + lane_gap * max(0, len(party_nodes) - 1)
-    cur_top = total_h / 2.0
-    party_lanes: Dict[str, Tuple[float, float, float]] = {}  # party_name -> (center_y, y_min, y_max)
-    for pn, lh in zip(party_nodes, lane_heights):
-        y_max = cur_top
-        y_min = cur_top - lh
-        cy = (y_top_mid := (y_max + y_min) / 2.0)
-        cur_top = y_min - lane_gap
-        pn['x'] = 0.0
-        pn['y'] = round(cy, 2)
-        pn['size'] = _log_size(pn['total_volume'], 14.0, 26.0, 3e9)
-        party_lanes[pn['party_name'] or '無所属'] = (cy, y_min, y_max)
-
-    # Place politicians within their party's vertical lane (Center column)
-    for pname, plist in pols_by_party.items():
-        plist.sort(key=lambda n: -n['total_volume'])
-        cy, y_min, y_max = party_lanes.get(pname, (0.0, -80.0, 80.0))
-        half_h = max(35.0, (y_max - y_min) * 0.42)
-        for idx, pn in enumerate(plist):
-            ang = idx * 2.399963229728653  # golden angle
-            frac = math.sqrt((idx + 1) / max(1, len(plist)))
-            pn['x'] = round(max(-210.0, min(210.0, math.cos(ang) * 195.0 * frac)), 2)
-            pn['y'] = round(max(y_min + 12.0, min(y_max - 12.0, cy + math.sin(ang) * half_h * frac)), 2)
-            pn['size'] = _log_size(pn['total_volume'], 6.5, 13.5, 5e8)
-
-    # Place organizations within their linked politician/party lane (Center column)
-    orgs_by_anchor: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for oid in active_orgs:
-        org_nid = f'org:{oid}'
-        pols = org_pol_map.get(oid, [])
-        anchor_id = f'pol:{pols[0]["politician_id"]}' if pols else f'party:{nodes[org_nid]["party_name"]}'
-        orgs_by_anchor[anchor_id].append(nodes[org_nid])
-    for anchor_id, olist in orgs_by_anchor.items():
-        ax = nodes[anchor_id]['x'] if anchor_id in nodes else 0.0
-        ay = nodes[anchor_id]['y'] if anchor_id in nodes else 0.0
-        olist.sort(key=lambda n: -n['total_volume'])
-        for idx, on in enumerate(olist):
-            pname = on['party_name'] or '無所属'
-            _, y_min, y_max = party_lanes.get(pname, (ay, ay - 80.0, ay + 80.0))
-            r = 36.0 + 18.0 * math.sqrt(idx + 1)
-            ang = _stable_angle(on['node_id']) + idx * 2.399963229728653
-            on['x'] = round(max(-360.0, min(360.0, ax + math.cos(ang) * r)), 2)
-            on['y'] = round(max(y_min + 10.0, min(y_max - 10.0, ay + math.sin(ang) * min(r, (y_max - y_min) * 0.45))), 2)
-            on['size'] = _log_size(on['total_volume'], 5.0, 16.0, 5e8)
-
-    # Place donors (Left), dual-role (Center), and recipients (Right) at amount-weighted centroid Y
-    neighbor_orgs: Dict[str, List[Tuple[float, float, int]]] = defaultdict(list)
-    income_edge_count: Dict[str, int] = defaultdict(int)
-    expense_edge_count: Dict[str, int] = defaultdict(int)
-    for e in edges.values():
-        if e['edge_type'] == 'income':
-            income_edge_count[e['source_id']] += 1
-            if e['target_id'].startswith('org:'):
-                tgt = nodes[e['target_id']]
-                neighbor_orgs[e['source_id']].append((tgt['x'], tgt['y'], e['amount']))
-        elif e['edge_type'] == 'expense':
-            expense_edge_count[e['target_id']] += 1
-            if e['source_id'].startswith('org:'):
-                src = nodes[e['source_id']]
-                neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
-
-    left_single_nodes: List[Dict[str, Any]] = []
-    left_multi_nodes: List[Dict[str, Any]] = []
-    center_nodes: List[Dict[str, Any]] = [
-        n for n in nodes.values() if n['node_type'] in ('party', 'politician', 'organization')
-    ]
-    right_multi_nodes: List[Dict[str, Any]] = []
-    right_single_nodes: List[Dict[str, Any]] = []
-
-    for nid, n in nodes.items():
-        if n['node_type'] in ('party', 'politician', 'organization'):
-            continue
-        anchors = neighbor_orgs.get(nid, [])
-        if anchors:
-            w_tot = sum(max(1, a[2]) for a in anchors)
-            cy = sum(a[1] * max(1, a[2]) for a in anchors) / w_tot
-        else:
-            cy = 0.0
-
-        ang = _stable_angle(nid)
-        jitter_x = math.cos(ang) * 75.0
-        jitter_y = math.sin(ang) * 45.0
-        vol_ratio = min(1.0, math.log10(max(10_000, n['total_volume'])) / 9.0)  # 0..1
-
-        if n['node_type'] == 'other_income':
-            n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
-            n['x'] = round(-620.0 + math.cos(ang) * 35.0, 2)
-            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            left_multi_nodes.append(n)
-        elif n['node_type'] == 'other_expense':
-            n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
-            n['x'] = round(620.0 + math.cos(ang) * 35.0, 2)
-            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            right_multi_nodes.append(n)
-        else:
-            if n['node_type'] == 'corp':
-                n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
-            else:
-                n['size'] = _log_size(n['total_volume'], 2.0, 5.5, 1e7)
-
-            is_political_org = (n.get('org_category') or '') == '政治団体'
-            is_pure_funder = (not is_political_org) and n['total_out'] > 0 and n['total_in'] == 0
-            is_pure_recipient = (not is_political_org) and n['total_in'] > 0 and n['total_out'] == 0
-            if is_pure_funder:
-                if income_edge_count.get(nid, 0) == 1:
-                    base_x = -1950.0 + vol_ratio * 460.0
-                    n['x'] = round(max(-2050.0, min(-1380.0, base_x + jitter_x)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    left_single_nodes.append(n)
-                else:
-                    base_x = -1140.0 + vol_ratio * 340.0
-                    n['x'] = round(max(-1200.0, min(-690.0, base_x + jitter_x)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    left_multi_nodes.append(n)
-            elif is_pure_recipient:
-                if expense_edge_count.get(nid, 0) == 1:
-                    base_x = 1950.0 - vol_ratio * 460.0
-                    n['x'] = round(max(1380.0, min(2050.0, base_x + jitter_x)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    right_single_nodes.append(n)
-                else:
-                    base_x = 1140.0 - vol_ratio * 340.0
-                    n['x'] = round(max(690.0, min(1200.0, base_x + jitter_x)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    right_multi_nodes.append(n)
-            else:
-                # Political orgs (even single-sided) and dual-role nodes stay in Center column
-                side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
-                base_cx = 320.0 if is_political_org else 375.0
-                n['x'] = round(side * (base_cx + abs(math.cos(ang)) * 65.0), 2)
-                n['y'] = round(cy + jitter_y * 0.6, 2)
-                center_nodes.append(n)
-
-    def _resolve_overlaps(col_nodes: List[Dict[str, Any]], min_x: float, max_x: float, iterations: int = 6):
-        if len(col_nodes) < 2:
-            return
-        cell_size = 28.0
-        pad = 2.5
-        for _ in range(iterations):
-            grid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-            for idx, nd in enumerate(col_nodes):
-                gx = int(math.floor(nd['x'] / cell_size))
-                gy = int(math.floor(nd['y'] / cell_size))
-                grid[(gx, gy)].append(idx)
-
-            for i, ni in enumerate(col_nodes):
-                gx = int(math.floor(ni['x'] / cell_size))
-                gy = int(math.floor(ni['y'] / cell_size))
-                ri = max(2.0, float(ni['size']))
-                for dgx in (-1, 0, 1):
-                    for dgy in (-1, 0, 1):
-                        for j in grid.get((gx + dgx, gy + dgy), ()):
-                            if j <= i:
-                                continue
-                            nj = col_nodes[j]
-                            dx = nj['x'] - ni['x']
-                            dy = nj['y'] - ni['y']
-                            min_d = ri + max(2.0, float(nj['size'])) + pad
-                            dist_sq = dx * dx + dy * dy
-                            if dist_sq < min_d * min_d:
-                                if dist_sq < 1e-6:
-                                    a = _stable_angle(ni['node_id'] + nj['node_id'])
-                                    ux, uy = math.cos(a), math.sin(a)
-                                    dist = 0.0
-                                else:
-                                    dist = math.sqrt(dist_sq)
-                                    ux, uy = dx / dist, dy / dist
-                                push = min(14.0, 0.5 * (min_d - dist))
-                                ni['x'] = max(min_x, min(max_x, ni['x'] - ux * push))
-                                ni['y'] = ni['y'] - uy * push
-                                nj['x'] = max(min_x, min(max_x, nj['x'] + ux * push))
-                                nj['y'] = nj['y'] + uy * push
-
-        for nd in col_nodes:
-            nd['x'] = round(nd['x'], 2)
-            nd['y'] = round(nd['y'], 2)
-
-    _resolve_overlaps(left_single_nodes, -2150.0, -1320.0)
-    _resolve_overlaps(left_multi_nodes, -1240.0, -530.0)
-    _resolve_overlaps(center_nodes, -460.0, 460.0)
-    _resolve_overlaps(right_multi_nodes, 530.0, 1240.0)
-    _resolve_overlaps(right_single_nodes, 1320.0, 2150.0)
+    # 5. Precompute 5-band + vertical party lane coordinates & pack Tier 1-2 without 4+ pileups
+    apply_five_band_layout(nodes, edges, org_pol_map)
 
     meta = {
         'fiscal_year': fy,

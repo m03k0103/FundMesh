@@ -238,22 +238,22 @@ class ExportFromGiinTest(unittest.TestCase):
         self.assertEqual(exp_indiv[0]['label'], '個人 講師')
 
     def test_cr_fm_02_three_column_layout(self):
-        self.assertLess(self.node_map['corp:corp_funder']['x'], -500.0)
-        self.assertLess(self.node_map['indiv:indiv_over_1m']['x'], -500.0)
+        self.assertLess(self.node_map['corp:corp_funder']['x'], export_from_giin.BAND_CENTER[0])
+        self.assertLess(self.node_map['indiv:indiv_over_1m']['x'], export_from_giin.BAND_CENTER[0])
 
         for nid in ('party:自民', 'party:維新', 'org:1', 'pol:10', 'extorg:polorg_funder'):
-            self.assertGreaterEqual(self.node_map[nid]['x'], -460.0)
-            self.assertLessEqual(self.node_map[nid]['x'], 460.0)
+            self.assertGreaterEqual(self.node_map[nid]['x'], export_from_giin.BAND_CENTER[0])
+            self.assertLessEqual(self.node_map[nid]['x'], export_from_giin.BAND_CENTER[1])
 
         rec_pol_orgs = [n for n in self.nodes if n['label'] == '受取政治団体X']
         self.assertEqual(len(rec_pol_orgs), 1)
-        self.assertGreaterEqual(rec_pol_orgs[0]['x'], -460.0)
-        self.assertLessEqual(rec_pol_orgs[0]['x'], 460.0)
+        self.assertGreaterEqual(rec_pol_orgs[0]['x'], export_from_giin.BAND_CENTER[0])
+        self.assertLessEqual(rec_pol_orgs[0]['x'], export_from_giin.BAND_CENTER[1])
 
         rec_nodes = [n for n in self.nodes if n['label'] in ('株式会社印刷センター', '大阪印刷株式会社')]
         self.assertEqual(len(rec_nodes), 2)
         for rn in rec_nodes:
-            self.assertGreater(rn['x'], 500.0)
+            self.assertGreater(rn['x'], export_from_giin.BAND_CENTER[1])
 
     def test_cr_fm_03_party_vertical_lane_order(self):
         self.assertGreater(self.node_map['party:自民']['y'], self.node_map['party:維新']['y'])
@@ -392,21 +392,52 @@ class ExportFromGiinTest(unittest.TestCase):
         self.assertEqual(self.node_map['party:自民']['party_name'], '自民')
 
     def test_single_edge_donors_and_recipients_placed_outer(self):
-        # Single income edge donor placed outer left (<= -1320), multi-edge donor placed inner left
+        # Single income edge donor placed in BAND_LEFT_SINGLE, multi-edge donor placed in BAND_LEFT_MULTI
         single_donor = self.node_map['corp:corp_funder']
         multi_donor = self.node_map['indiv:indiv_over_1m']
-        self.assertLessEqual(single_donor['x'], -1320.0)
-        self.assertGreaterEqual(multi_donor['x'], -1240.0)
-        self.assertLessEqual(multi_donor['x'], -530.0)
+        self.assertGreaterEqual(single_donor['x'], export_from_giin.BAND_LEFT_SINGLE[0])
+        self.assertLessEqual(single_donor['x'], export_from_giin.BAND_LEFT_SINGLE[1])
+        self.assertGreaterEqual(multi_donor['x'], export_from_giin.BAND_LEFT_MULTI[0])
+        self.assertLessEqual(multi_donor['x'], export_from_giin.BAND_LEFT_MULTI[1])
         self.assertLess(single_donor['x'], multi_donor['x'])
 
-        # Single expense edge recipient placed outer right (>= 1320), multi-edge recipient placed inner right
+        # Single expense edge recipient placed in BAND_RIGHT_SINGLE, multi-edge recipient placed in BAND_RIGHT_MULTI
         single_rec = next(n for n in self.nodes if n['label'] == '大阪印刷株式会社')
         multi_rec = next(n for n in self.nodes if n['label'] == '株式会社印刷センター')
-        self.assertGreaterEqual(single_rec['x'], 1320.0)
-        self.assertGreaterEqual(multi_rec['x'], 530.0)
-        self.assertLessEqual(multi_rec['x'], 1240.0)
+        self.assertGreaterEqual(single_rec['x'], export_from_giin.BAND_RIGHT_SINGLE[0])
+        self.assertLessEqual(single_rec['x'], export_from_giin.BAND_RIGHT_SINGLE[1])
+        self.assertGreaterEqual(multi_rec['x'], export_from_giin.BAND_RIGHT_MULTI[0])
+        self.assertLessEqual(multi_rec['x'], export_from_giin.BAND_RIGHT_MULTI[1])
         self.assertGreater(single_rec['x'], multi_rec['x'])
+
+    def test_no_four_plus_overlaps_on_dense_tier12_cluster(self):
+        dense_conn = _create_mock_giin_db()
+        try:
+            for k in range(100, 125):
+                dense_conn.execute(
+                    'INSERT INTO donors VALUES (?, ?, ?, ?)',
+                    (k, f'dense_corp_{k}', '法人', ''),
+                )
+                dense_conn.execute(
+                    'INSERT INTO income_details VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (k, 101, k, '法人', f'密集商事{k}株式会社', '東京都', '', '', 1_200_000, 'r101.pdf', 'org101.pdf'),
+                )
+            dense_conn.commit()
+            _m, dense_nodes, _e = export_from_giin.build_graph_for_year(dense_conn, 'R7', anonymize_individuals=True)
+            t12 = [n for n in dense_nodes if int(n['lod_tier']) in (1, 2)]
+            for i, ni in enumerate(t12):
+                ov = 0
+                for j, nj in enumerate(t12):
+                    if i == j:
+                        continue
+                    dx = ni['x'] - nj['x']
+                    dy = ni['y'] - nj['y']
+                    rsum = float(ni['size']) + float(nj['size'])
+                    if dx * dx + dy * dy < rsum * rsum:
+                        ov += 1
+                self.assertEqual(ov, 0, f"Node {ni['node_id']} still overlaps {ov} Tier 1-2 neighbors")
+        finally:
+            dense_conn.close()
 
 
 def _create_entity_unified_db() -> sqlite3.Connection:
@@ -578,9 +609,9 @@ class EntityIdUnificationTest(unittest.TestCase):
         self.assertEqual(corp['total_out'], 1_000_000)
         self.assertEqual(corp['total_in'], 400_000)
         self.assertEqual(corp['total_volume'], 1_400_000)
-        # Dual-role corporation placed in Center column (-460 <= x <= 460)
-        self.assertGreaterEqual(corp['x'], -460.0)
-        self.assertLessEqual(corp['x'], 460.0)
+        # Dual-role corporation placed in Center column (BAND_CENTER)
+        self.assertGreaterEqual(corp['x'], export_from_giin.BAND_CENTER[0])
+        self.assertLessEqual(corp['x'], export_from_giin.BAND_CENTER[1])
         self.assertTrue(any(e['source_id'] == 'corp:1234567890123' and e['target_id'] == 'org:1' for e in edges))
         self.assertTrue(any(e['source_id'] == 'org:2' and e['target_id'] == 'corp:1234567890123' for e in edges))
 
