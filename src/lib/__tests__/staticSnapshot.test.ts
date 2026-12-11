@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  fetchStaticGraphTier,
   filterSearchRows,
+  preloadSearchIndex,
   unpackCompactGraph,
   unpackSearchIndex,
   type CompactGraphPayload,
@@ -140,5 +142,70 @@ describe('staticSnapshot helpers', () => {
 
     // Empty / whitespace query
     expect(filterSearchRows(unpacked, '   ', 15)).toEqual([]);
+  });
+
+  it('fetches and merges multi-chunk graph and search manifests seamlessly', async () => {
+    const mockRoutes: Record<string, unknown> = {
+      '/data/graph_R9_t2.json': {
+        fiscal_year: 'R9',
+        lod: 2,
+        chunks: ['graph_R9_t2_p1.json', 'graph_R9_t2_p2.json'],
+      },
+      '/data/graph_R9_t2_p1.json': {
+        fiscal_year: 'R9',
+        lod: 2,
+        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url'],
+        nodes: [['R9', 'org:1', 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 100, 50, 150, 2, '政党', '東京都', '', '', '', 'a.pdf', '']],
+        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url'],
+        edges: [],
+      },
+      '/data/graph_R9_t2_p2.json': {
+        fiscal_year: 'R9',
+        lod: 2,
+        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url'],
+        nodes: [['R9', 'corp:2', 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 0, 100, 100, 2, '', '東京都', '', '', '', 'a.pdf', '']],
+        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url'],
+        edges: [['R9', 'e:1', 'corp:2', 'org:1', 'income', 100, 1, 2, '法人寄附', 'a.pdf', '']],
+      },
+      '/data/search_R9_all.json': {
+        fiscal_year: 'R9',
+        chunks: ['search_R9_all_p1.json', 'search_R9_all_p2.json'],
+      },
+      '/data/search_R9_all_p1.json': {
+        fiscal_year: 'R9',
+        cols: ['node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_volume', 'lod_tier', 'prefecture'],
+        rows: [['org:1', 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 150, 2, '東京都']],
+      },
+      '/data/search_R9_all_p2.json': {
+        fiscal_year: 'R9',
+        cols: ['node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_volume', 'lod_tier', 'prefecture'],
+        rows: [['corp:2', 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 100, 2, '東京都']],
+      },
+    };
+
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const body = mockRoutes[url];
+      if (!body) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const tier2 = await fetchStaticGraphTier('R9', 2);
+      expect(tier2).not.toBeNull();
+      expect(tier2!.nodes.map((n) => n.node_id)).toEqual(['org:1', 'corp:2']);
+      expect(tier2!.edges.map((e) => e.edge_id)).toEqual(['e:1']);
+
+      const searchRows = await preloadSearchIndex('R9');
+      expect(searchRows).not.toBeNull();
+      expect(searchRows!.map((r) => r.node_id)).toEqual(['org:1', 'corp:2']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

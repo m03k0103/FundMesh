@@ -17,7 +17,7 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
@@ -1320,6 +1320,36 @@ STATIC_SEARCH_COLS = [
     'prefecture',
 ]
 
+DEFAULT_MAX_STATIC_CHUNK_BYTES = 20 * 1024 * 1024
+CLOUDFLARE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+
+
+def _json_utf8_bytes(payload: Any) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+
+
+def _split_rows_by_utf8_budget(rows: Sequence[Any], row_budget: int) -> List[List[Any]]:
+    """シリアライズ後の UTF-8 バイト長が row_budget 以下になるよう配列チャンクへ分割する。"""
+    if not rows:
+        return []
+    budget = max(1, int(row_budget))
+    chunks: List[List[Any]] = []
+    current: List[Any] = []
+    current_bytes = 2  # '[]'
+    for row in rows:
+        item_bytes = _json_utf8_bytes(row)
+        added = item_bytes + (1 if current else 0)
+        if current and current_bytes + added > budget:
+            chunks.append(current)
+            current = [row]
+            current_bytes = 2 + item_bytes
+        else:
+            current.append(row)
+            current_bytes += added
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 def _atomic_write_json(path: str, payload: Any) -> int:
     """UTF-8 JSONを一時ファイル経由でアトミックに書き出し、ファイルサイズ(bytes)を返す。"""
@@ -1338,6 +1368,7 @@ def write_static_snapshots(
     static_dir: str,
     target: str,
     anonymize_individuals: bool,
+    max_chunk_bytes: int = DEFAULT_MAX_STATIC_CHUNK_BYTES,
 ) -> List[str]:
     """Workers Static Assets 配信用のコンパクト JSON スナップショット群を出力する。"""
     os.makedirs(static_dir, exist_ok=True)
@@ -1351,6 +1382,11 @@ def write_static_snapshots(
     def emit_json(filename: str, payload: Any) -> None:
         out_path = os.path.join(static_dir, filename)
         size_bytes = _atomic_write_json(out_path, payload)
+        if size_bytes >= CLOUDFLARE_MAX_ASSET_BYTES:
+            raise RuntimeError(
+                f'[FAIL-FAST] Static asset {filename} is {size_bytes:,} bytes '
+                f'(>= {CLOUDFLARE_MAX_ASSET_BYTES:,} bytes Cloudflare limit)'
+            )
         written_files.append({'name': filename, 'bytes': size_bytes})
         written_paths.append(out_path)
 
@@ -1412,30 +1448,95 @@ def write_static_snapshots(
                 (e for e in fy_edges if int(e.get('lod_tier') or 3) == lod),
                 key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
             )
-            emit_json(
-                f'graph_{fy}_t{lod}.json',
-                {
+            node_tuples = [[n[c] for c in STATIC_NODE_COLS] for n in tier_nodes]
+            edge_tuples = [[e[c] for c in STATIC_EDGE_COLS] for e in tier_edges]
+            full_graph = {
+                'fiscal_year': fy,
+                'lod': lod,
+                'node_cols': STATIC_NODE_COLS,
+                'nodes': node_tuples,
+                'edge_cols': STATIC_EDGE_COLS,
+                'edges': edge_tuples,
+            }
+            if _json_utf8_bytes(full_graph) <= max_chunk_bytes:
+                emit_json(f'graph_{fy}_t{lod}.json', full_graph)
+            else:
+                graph_overhead = _json_utf8_bytes({
                     'fiscal_year': fy,
                     'lod': lod,
                     'node_cols': STATIC_NODE_COLS,
-                    'nodes': [[n[c] for c in STATIC_NODE_COLS] for n in tier_nodes],
+                    'nodes': [],
                     'edge_cols': STATIC_EDGE_COLS,
-                    'edges': [[e[c] for c in STATIC_EDGE_COLS] for e in tier_edges],
-                },
-            )
+                    'edges': [],
+                })
+                row_budget = max(1, max_chunk_bytes - graph_overhead)
+                node_chunks = _split_rows_by_utf8_budget(node_tuples, row_budget)
+                edge_chunks = _split_rows_by_utf8_budget(edge_tuples, row_budget)
+                part_specs: List[Tuple[List[Any], List[Any]]] = (
+                    [(nc, []) for nc in node_chunks] + [([], ec) for ec in edge_chunks]
+                )
+                part_filenames: List[str] = []
+                for idx, (pn, pe) in enumerate(part_specs, start=1):
+                    p_name = f'graph_{fy}_t{lod}_p{idx}.json'
+                    emit_json(
+                        p_name,
+                        {
+                            'fiscal_year': fy,
+                            'lod': lod,
+                            'node_cols': STATIC_NODE_COLS,
+                            'nodes': pn,
+                            'edge_cols': STATIC_EDGE_COLS,
+                            'edges': pe,
+                        },
+                    )
+                    part_filenames.append(p_name)
+                emit_json(
+                    f'graph_{fy}_t{lod}.json',
+                    {
+                        'fiscal_year': fy,
+                        'lod': lod,
+                        'chunks': part_filenames,
+                    },
+                )
 
         all_sorted_nodes = sorted(
             fy_nodes,
             key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
         )
-        emit_json(
-            f'search_{fy}_all.json',
-            {
+        search_tuples = [[n[c] for c in STATIC_SEARCH_COLS] for n in all_sorted_nodes]
+        full_search = {
+            'fiscal_year': fy,
+            'cols': STATIC_SEARCH_COLS,
+            'rows': search_tuples,
+        }
+        if _json_utf8_bytes(full_search) <= max_chunk_bytes:
+            emit_json(f'search_{fy}_all.json', full_search)
+        else:
+            search_overhead = _json_utf8_bytes({
                 'fiscal_year': fy,
                 'cols': STATIC_SEARCH_COLS,
-                'rows': [[n[c] for c in STATIC_SEARCH_COLS] for n in all_sorted_nodes],
-            },
-        )
+                'rows': [],
+            })
+            row_chunks = _split_rows_by_utf8_budget(search_tuples, max(1, max_chunk_bytes - search_overhead))
+            part_filenames = []
+            for idx, pr in enumerate(row_chunks, start=1):
+                p_name = f'search_{fy}_all_p{idx}.json'
+                emit_json(
+                    p_name,
+                    {
+                        'fiscal_year': fy,
+                        'cols': STATIC_SEARCH_COLS,
+                        'rows': pr,
+                    },
+                )
+                part_filenames.append(p_name)
+            emit_json(
+                f'search_{fy}_all.json',
+                {
+                    'fiscal_year': fy,
+                    'chunks': part_filenames,
+                },
+            )
 
     # 3. manifest.json
     emit_json(

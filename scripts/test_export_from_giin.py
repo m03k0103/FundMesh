@@ -383,6 +383,59 @@ class ExportFromGiinTest(unittest.TestCase):
             for real_name in ('高橋 一郎', '秘密 太郎', '匿名 花子', '個人 講師'):
                 self.assertNotIn(real_name, all_labels)
 
+    def test_write_static_snapshots_chunks_oversized_graph_and_search_payloads(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            budget = 900
+            export_from_giin.write_static_snapshots(
+                [self.meta],
+                self.nodes,
+                self.edges,
+                static_dir=tmpdir,
+                target='public',
+                anonymize_individuals=True,
+                max_chunk_bytes=budget,
+            )
+
+            expected_t2_nodes = [n['node_id'] for n in self.nodes if n.get('node_type') not in ('other_income', 'other_expense') and int(n.get('lod_tier') or 3) == 2]
+            expected_t2_edges = [e['edge_id'] for e in self.edges if not str(e.get('source_id') or '').startswith('other_inc:') and not str(e.get('target_id') or '').startswith('other_exp:') and int(e.get('lod_tier') or 3) == 2]
+            self.assertGreater(len(expected_t2_nodes), 0)
+
+            with open(os.path.join(tmpdir, 'graph_R7_t2.json'), 'r', encoding='utf-8') as f:
+                t2_manifest = json.load(f)
+            self.assertIn('chunks', t2_manifest)
+            self.assertGreater(len(t2_manifest['chunks']), 1)
+
+            reconstructed_nodes = []
+            reconstructed_edges = []
+            for fn in t2_manifest['chunks']:
+                chunk_path = os.path.join(tmpdir, fn)
+                self.assertTrue(os.path.exists(chunk_path))
+                self.assertLessEqual(os.path.getsize(chunk_path), budget)
+                with open(chunk_path, 'r', encoding='utf-8') as f:
+                    part = json.load(f)
+                nid_idx = part['node_cols'].index('node_id')
+                eid_idx = part['edge_cols'].index('edge_id')
+                reconstructed_nodes.extend(row[nid_idx] for row in part['nodes'])
+                reconstructed_edges.extend(row[eid_idx] for row in part['edges'])
+            self.assertEqual(set(reconstructed_nodes), set(expected_t2_nodes))
+            self.assertEqual(set(reconstructed_edges), set(expected_t2_edges))
+
+            expected_search_ids = [n['node_id'] for n in self.nodes if n.get('node_type') not in ('other_income', 'other_expense')]
+            with open(os.path.join(tmpdir, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
+                s_manifest = json.load(f)
+            self.assertIn('chunks', s_manifest)
+            self.assertGreater(len(s_manifest['chunks']), 1)
+            reconstructed_search_ids = []
+            for fn in s_manifest['chunks']:
+                chunk_path = os.path.join(tmpdir, fn)
+                self.assertTrue(os.path.exists(chunk_path))
+                self.assertLessEqual(os.path.getsize(chunk_path), budget)
+                with open(chunk_path, 'r', encoding='utf-8') as f:
+                    spart = json.load(f)
+                sid_idx = spart['cols'].index('node_id')
+                reconstructed_search_ids.extend(row[sid_idx] for row in spart['rows'])
+            self.assertEqual(set(reconstructed_search_ids), set(expected_search_ids))
+
     def test_external_donors_do_not_inherit_recipient_party(self):
         self.assertEqual(self.node_map['corp:corp_funder']['party_name'], '')
         self.assertEqual(self.node_map['extorg:polorg_funder']['party_name'], '')
