@@ -21,10 +21,21 @@ export interface CompactGraphPayload {
   edges: unknown[][];
 }
 
+export interface ChunkedGraphManifest {
+  fiscal_year: string;
+  lod: number;
+  chunks: string[];
+}
+
 export interface CompactSearchPayload {
   fiscal_year: string;
   cols: string[];
   rows: unknown[][];
+}
+
+export interface ChunkedSearchManifest {
+  fiscal_year: string;
+  chunks: string[];
 }
 
 function mapCompactRows<T>(
@@ -126,8 +137,30 @@ export async function fetchStaticGraphTier(
   signal?: AbortSignal
 ): Promise<{ fiscal_year: string; lod: number; nodes: GraphNodeRow[]; edges: GraphEdgeRow[] } | null> {
   const url = `/data/graph_${encodeURIComponent(year)}_t${lod}.json`;
-  const payload = await fetchStaticJson<CompactGraphPayload>(url, signal);
-  if (!payload || !Array.isArray(payload.node_cols) || !Array.isArray(payload.edge_cols)) {
+  const payload = await fetchStaticJson<CompactGraphPayload | ChunkedGraphManifest>(url, signal);
+  if (!payload) return null;
+
+  if ('chunks' in payload && Array.isArray(payload.chunks)) {
+    if (payload.chunks.length === 0) {
+      return { fiscal_year: payload.fiscal_year || year, lod: payload.lod ?? lod, nodes: [], edges: [] };
+    }
+    const chunkPayloads = await Promise.all(
+      payload.chunks.map((fn) => fetchStaticJson<CompactGraphPayload>(`/data/${encodeURIComponent(fn)}`, signal))
+    );
+    const nodes: GraphNodeRow[] = [];
+    const edges: GraphEdgeRow[] = [];
+    for (const chunk of chunkPayloads) {
+      if (!chunk || !Array.isArray(chunk.node_cols) || !Array.isArray(chunk.edge_cols)) {
+        return null;
+      }
+      const unpacked = unpackCompactGraph(chunk);
+      nodes.push(...unpacked.nodes);
+      edges.push(...unpacked.edges);
+    }
+    return { fiscal_year: payload.fiscal_year || year, lod: payload.lod ?? lod, nodes, edges };
+  }
+
+  if (!('node_cols' in payload) || !Array.isArray(payload.node_cols) || !Array.isArray(payload.edge_cols)) {
     return null;
   }
   return unpackCompactGraph(payload);
@@ -163,11 +196,27 @@ export async function preloadSearchIndex(year: string): Promise<GraphNodeRow[] |
 
   const promise = (async () => {
     const url = `/data/search_${encodeURIComponent(year)}_all.json`;
-    const payload = await fetchStaticJson<CompactSearchPayload>(url);
-    if (!payload || !Array.isArray(payload.cols) || !Array.isArray(payload.rows)) {
-      return null;
+    const payload = await fetchStaticJson<CompactSearchPayload | ChunkedSearchManifest>(url);
+    if (!payload) return null;
+
+    let rows: GraphNodeRow[];
+    if ('chunks' in payload && Array.isArray(payload.chunks)) {
+      const chunkPayloads = await Promise.all(
+        payload.chunks.map((fn) => fetchStaticJson<CompactSearchPayload>(`/data/${encodeURIComponent(fn)}`))
+      );
+      rows = [];
+      for (const chunk of chunkPayloads) {
+        if (!chunk || !Array.isArray(chunk.cols) || !Array.isArray(chunk.rows)) {
+          return null;
+        }
+        rows.push(...unpackSearchIndex(chunk));
+      }
+    } else {
+      if (!('cols' in payload) || !Array.isArray(payload.cols) || !Array.isArray(payload.rows)) {
+        return null;
+      }
+      rows = unpackSearchIndex(payload);
     }
-    const rows = unpackSearchIndex(payload);
     searchIndexCache.set(year, rows);
     return rows;
   })().finally(() => {

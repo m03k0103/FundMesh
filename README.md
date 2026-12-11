@@ -32,12 +32,16 @@ start.bat                  # AbrGeocoder (Port 8013) + FundMesh (Port 8012) を�
 
 ## 本番デプロイ（Cloudflare Workers + D1）
 
+D1 無料プランの書込上限（1 日あたり `100,000 rows_written`）を超過しないよう、`npm run d1:seed:remote` は自動的に `95,000 rows_written/日` 未満で安全停止し、進捗を `migrations/seed_batches_public/.remote_seed_state.json` へ保存します（翌日 UTC 00:00 / JST 09:00 以降に同コマンドで続きから自動再開）。
+
 ```bash
 npx wrangler login
 npx wrangler d1 create fundmesh-db
 # 出力された database_id を wrangler.jsonc に設定
-npm run d1:seed:remote
-npm run deploy
+npm run deploy                 # Worker + 静的JSONスナップショット (<25 MiB分割) を先に公開
+npm run d1:seed:remote:reset   # Day 1: スキーマ初期化 + 95,000 writes 上限まで Tier 1 優先投入
+npm run d1:seed:status         # 分割投入の累計進捗・残バッチ数を確認
+npm run d1:seed:remote         # Day 2以降: 完了まで毎日 1 回再実行（自動レジューム）
 ```
 
 ## テスト

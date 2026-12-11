@@ -17,7 +17,7 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
@@ -164,6 +164,14 @@ def _log_size(volume: int, lo: float, hi: float, scale: float = 1e9) -> float:
         return lo
     ratio = min(1.0, math.log10(max(1, volume)) / math.log10(scale))
     return round(lo + (hi - lo) * max(0.0, ratio), 2)
+
+
+_SAFE_HTTP_URL_RE = re.compile(r'^https?://', re.IGNORECASE)
+
+
+def _safe_http_url(val: Any) -> str:
+    s = str(val or '').strip()
+    return s if (s and _SAFE_HTTP_URL_RE.match(s)) else ''
 
 
 def _sql_str(val: Any) -> str:
@@ -869,11 +877,15 @@ def build_graph_for_year(
                 'diet_member_id': kwargs.get('diet_member_id', ''),
                 'house': kwargs.get('house', ''),
                 'source_pdf_name': kwargs.get('source_pdf_name', ''),
-                'source_pdf_url': kwargs.get('source_pdf_url', ''),
+                'source_pdf_url': _safe_http_url(kwargs.get('source_pdf_url', '')),
             }
         else:
             n = nodes[nid]
             n['lod_tier'] = min(n['lod_tier'], kwargs.get('lod_tier', 3))
+            if not n['source_pdf_url']:
+                safe_url = _safe_http_url(kwargs.get('source_pdf_url', ''))
+                if safe_url:
+                    n['source_pdf_url'] = safe_url
             if not n['party_name'] and kwargs.get('party_name'):
                 n['party_name'] = kwargs['party_name']
             in_pref = kwargs.get('prefecture') or ''
@@ -913,7 +925,7 @@ def build_graph_for_year(
                 'lod_tier': lod_tier,
                 'category': category,
                 'source_pdf_name': src_pdf,
-                'source_pdf_url': src_pdf_url,
+                'source_pdf_url': _safe_http_url(src_pdf_url),
             }
 
     # Rank active orgs by volume to assign lod_tier=1 to top 120 or >= 5M yen or having expense details
@@ -1206,7 +1218,7 @@ def write_sql_batches(
     all_nodes: List[Dict[str, Any]],
     all_edges: List[Dict[str, Any]],
     out_dir: str,
-    batch_size: int = 1500,
+    batch_size: int = 500,
 ) -> List[str]:
     os.makedirs(out_dir, exist_ok=True)
     for fn in os.listdir(out_dir):
@@ -1219,52 +1231,111 @@ def write_sql_batches(
     def emit(stmts: List[str]):
         nonlocal idx
         idx += 1
-        path = os.path.join(out_dir, f'seed_{idx:03d}.sql')
+        path = os.path.join(out_dir, f'seed_{idx:05d}.sql')
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write('\n'.join(stmts) + '\n')
         files.append(path)
 
-    # Batch 1: clear + meta_years
-    init_stmts = [
-        'DELETE FROM graph_edges;',
-        'DELETE FROM graph_nodes;',
-        'DELETE FROM meta_years;',
-    ]
+    # Batch 1: idempotent meta_years upsert (tables are recreated by 0001_init.sql)
+    init_stmts = []
     for m in metas:
         init_stmts.append(
-            f"INSERT INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
+            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
             f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
         )
-    emit(init_stmts)
+    if init_stmts:
+        emit(init_stmts)
 
-    # Node batches
-    for i in range(0, len(all_nodes), batch_size):
-        chunk = all_nodes[i:i + batch_size]
-        stmts = []
-        for n in chunk:
-            stmts.append(
-                "INSERT INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
-                "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url) VALUES ("
-                f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
-                f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
-                f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
-                f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
-                f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])});"
-            )
-        emit(stmts)
+    # Order rows into 3 LOD-priority waves so Tier 1 hubs + 1-hop neighbors seed first
+    tier1_orgs = {
+        (str(n['fiscal_year']), str(n['node_id']))
+        for n in all_nodes
+        if str(n['node_id']).startswith('org:') and int(n.get('lod_tier') or 3) == 1
+    }
+    tier2_orgs = {
+        (str(n['fiscal_year']), str(n['node_id']))
+        for n in all_nodes
+        if str(n['node_id']).startswith('org:') and int(n.get('lod_tier') or 3) == 2
+    }
 
-    # Edge batches
-    for i in range(0, len(all_edges), batch_size):
-        chunk = all_edges[i:i + batch_size]
-        stmts = []
-        for e in chunk:
-            stmts.append(
-                "INSERT INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url) VALUES ("
-                f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
-                f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
-                f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])});"
-            )
-        emit(stmts)
+    def _node_wave(n: Dict[str, Any]) -> int:
+        fy = str(n['fiscal_year'])
+        nid = str(n['node_id'])
+        if n.get('node_type') in ('other_income', 'other_expense') and ':' in nid:
+            parent = f"org:{nid.split(':', 1)[1]}"
+            if (fy, parent) in tier1_orgs:
+                return 1
+            if (fy, parent) in tier2_orgs:
+                return 2
+            return 3
+        lod = int(n.get('lod_tier') or 3)
+        return 1 if lod == 1 else (2 if lod == 2 else 3)
+
+    def _edge_wave(e: Dict[str, Any]) -> int:
+        fy = str(e['fiscal_year'])
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        if src.startswith('other_inc:'):
+            parent = f"org:{src.split(':', 1)[1]}"
+            return 1 if (fy, parent) in tier1_orgs else (2 if (fy, parent) in tier2_orgs else 3)
+        if tgt.startswith('other_exp:'):
+            parent = f"org:{tgt.split(':', 1)[1]}"
+            return 1 if (fy, parent) in tier1_orgs else (2 if (fy, parent) in tier2_orgs else 3)
+        lod = int(e.get('lod_tier') or 3)
+        return 1 if lod == 1 else (2 if lod == 2 else 3)
+
+    wave_nodes: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: []}
+    for n in all_nodes:
+        wave_nodes[_node_wave(n)].append(n)
+    wave_edges: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: []}
+    for e in all_edges:
+        wave_edges[_edge_wave(e)].append(e)
+
+    assert sum(len(v) for v in wave_nodes.values()) == len(all_nodes)
+    assert sum(len(v) for v in wave_edges.values()) == len(all_edges)
+
+    def _emit_nodes(rows: List[Dict[str, Any]]) -> None:
+        ordered = sorted(
+            rows,
+            key=lambda n: (-int(n.get('total_volume') or 0), str(n['fiscal_year']), str(n['node_id'])),
+        )
+        for i in range(0, len(ordered), batch_size):
+            chunk = ordered[i:i + batch_size]
+            stmts = []
+            for n in chunk:
+                stmts.append(
+                    "INSERT OR REPLACE INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
+                    "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url) VALUES ("
+                    f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
+                    f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
+                    f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
+                    f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
+                    f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])});"
+                )
+            emit(stmts)
+
+    def _emit_edges(rows: List[Dict[str, Any]]) -> None:
+        ordered = sorted(
+            rows,
+            key=lambda e: (-int(e.get('amount') or 0), str(e['fiscal_year']), str(e['edge_id'])),
+        )
+        for i in range(0, len(ordered), batch_size):
+            chunk = ordered[i:i + batch_size]
+            stmts = []
+            for e in chunk:
+                stmts.append(
+                    "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url) VALUES ("
+                    f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
+                    f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
+                    f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])});"
+                )
+            emit(stmts)
+
+    for w in (1, 2, 3):
+        if wave_nodes[w]:
+            _emit_nodes(wave_nodes[w])
+        if wave_edges[w]:
+            _emit_edges(wave_edges[w])
 
     return files
 
@@ -1320,6 +1391,36 @@ STATIC_SEARCH_COLS = [
     'prefecture',
 ]
 
+DEFAULT_MAX_STATIC_CHUNK_BYTES = 20 * 1024 * 1024
+CLOUDFLARE_MAX_ASSET_BYTES = 25 * 1024 * 1024
+
+
+def _json_utf8_bytes(payload: Any) -> int:
+    return len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+
+
+def _split_rows_by_utf8_budget(rows: Sequence[Any], row_budget: int) -> List[List[Any]]:
+    """シリアライズ後の UTF-8 バイト長が row_budget 以下になるよう配列チャンクへ分割する。"""
+    if not rows:
+        return []
+    budget = max(1, int(row_budget))
+    chunks: List[List[Any]] = []
+    current: List[Any] = []
+    current_bytes = 2  # '[]'
+    for row in rows:
+        item_bytes = _json_utf8_bytes(row)
+        added = item_bytes + (1 if current else 0)
+        if current and current_bytes + added > budget:
+            chunks.append(current)
+            current = [row]
+            current_bytes = 2 + item_bytes
+        else:
+            current.append(row)
+            current_bytes += added
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 def _atomic_write_json(path: str, payload: Any) -> int:
     """UTF-8 JSONを一時ファイル経由でアトミックに書き出し、ファイルサイズ(bytes)を返す。"""
@@ -1338,6 +1439,7 @@ def write_static_snapshots(
     static_dir: str,
     target: str,
     anonymize_individuals: bool,
+    max_chunk_bytes: int = DEFAULT_MAX_STATIC_CHUNK_BYTES,
 ) -> List[str]:
     """Workers Static Assets 配信用のコンパクト JSON スナップショット群を出力する。"""
     os.makedirs(static_dir, exist_ok=True)
@@ -1351,6 +1453,11 @@ def write_static_snapshots(
     def emit_json(filename: str, payload: Any) -> None:
         out_path = os.path.join(static_dir, filename)
         size_bytes = _atomic_write_json(out_path, payload)
+        if size_bytes >= CLOUDFLARE_MAX_ASSET_BYTES:
+            raise RuntimeError(
+                f'[FAIL-FAST] Static asset {filename} is {size_bytes:,} bytes '
+                f'(>= {CLOUDFLARE_MAX_ASSET_BYTES:,} bytes Cloudflare limit)'
+            )
         written_files.append({'name': filename, 'bytes': size_bytes})
         written_paths.append(out_path)
 
@@ -1412,30 +1519,95 @@ def write_static_snapshots(
                 (e for e in fy_edges if int(e.get('lod_tier') or 3) == lod),
                 key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
             )
-            emit_json(
-                f'graph_{fy}_t{lod}.json',
-                {
+            node_tuples = [[n[c] for c in STATIC_NODE_COLS] for n in tier_nodes]
+            edge_tuples = [[e[c] for c in STATIC_EDGE_COLS] for e in tier_edges]
+            full_graph = {
+                'fiscal_year': fy,
+                'lod': lod,
+                'node_cols': STATIC_NODE_COLS,
+                'nodes': node_tuples,
+                'edge_cols': STATIC_EDGE_COLS,
+                'edges': edge_tuples,
+            }
+            if _json_utf8_bytes(full_graph) <= max_chunk_bytes:
+                emit_json(f'graph_{fy}_t{lod}.json', full_graph)
+            else:
+                graph_overhead = _json_utf8_bytes({
                     'fiscal_year': fy,
                     'lod': lod,
                     'node_cols': STATIC_NODE_COLS,
-                    'nodes': [[n[c] for c in STATIC_NODE_COLS] for n in tier_nodes],
+                    'nodes': [],
                     'edge_cols': STATIC_EDGE_COLS,
-                    'edges': [[e[c] for c in STATIC_EDGE_COLS] for e in tier_edges],
-                },
-            )
+                    'edges': [],
+                })
+                row_budget = max(1, max_chunk_bytes - graph_overhead)
+                node_chunks = _split_rows_by_utf8_budget(node_tuples, row_budget)
+                edge_chunks = _split_rows_by_utf8_budget(edge_tuples, row_budget)
+                part_specs: List[Tuple[List[Any], List[Any]]] = (
+                    [(nc, []) for nc in node_chunks] + [([], ec) for ec in edge_chunks]
+                )
+                part_filenames: List[str] = []
+                for idx, (pn, pe) in enumerate(part_specs, start=1):
+                    p_name = f'graph_{fy}_t{lod}_p{idx}.json'
+                    emit_json(
+                        p_name,
+                        {
+                            'fiscal_year': fy,
+                            'lod': lod,
+                            'node_cols': STATIC_NODE_COLS,
+                            'nodes': pn,
+                            'edge_cols': STATIC_EDGE_COLS,
+                            'edges': pe,
+                        },
+                    )
+                    part_filenames.append(p_name)
+                emit_json(
+                    f'graph_{fy}_t{lod}.json',
+                    {
+                        'fiscal_year': fy,
+                        'lod': lod,
+                        'chunks': part_filenames,
+                    },
+                )
 
         all_sorted_nodes = sorted(
             fy_nodes,
             key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
         )
-        emit_json(
-            f'search_{fy}_all.json',
-            {
+        search_tuples = [[n[c] for c in STATIC_SEARCH_COLS] for n in all_sorted_nodes]
+        full_search = {
+            'fiscal_year': fy,
+            'cols': STATIC_SEARCH_COLS,
+            'rows': search_tuples,
+        }
+        if _json_utf8_bytes(full_search) <= max_chunk_bytes:
+            emit_json(f'search_{fy}_all.json', full_search)
+        else:
+            search_overhead = _json_utf8_bytes({
                 'fiscal_year': fy,
                 'cols': STATIC_SEARCH_COLS,
-                'rows': [[n[c] for c in STATIC_SEARCH_COLS] for n in all_sorted_nodes],
-            },
-        )
+                'rows': [],
+            })
+            row_chunks = _split_rows_by_utf8_budget(search_tuples, max(1, max_chunk_bytes - search_overhead))
+            part_filenames = []
+            for idx, pr in enumerate(row_chunks, start=1):
+                p_name = f'search_{fy}_all_p{idx}.json'
+                emit_json(
+                    p_name,
+                    {
+                        'fiscal_year': fy,
+                        'cols': STATIC_SEARCH_COLS,
+                        'rows': pr,
+                    },
+                )
+                part_filenames.append(p_name)
+            emit_json(
+                f'search_{fy}_all.json',
+                {
+                    'fiscal_year': fy,
+                    'chunks': part_filenames,
+                },
+            )
 
     # 3. manifest.json
     emit_json(
@@ -1510,6 +1682,8 @@ def main():
                     'years': [m['fiscal_year'] for m in metas],
                     'total_nodes': len(all_nodes),
                     'total_edges': len(all_edges),
+                    'batch_count': sql_count,
+                    'batch_size': 500,
                 },
                 f,
                 ensure_ascii=False,

@@ -383,6 +383,59 @@ class ExportFromGiinTest(unittest.TestCase):
             for real_name in ('高橋 一郎', '秘密 太郎', '匿名 花子', '個人 講師'):
                 self.assertNotIn(real_name, all_labels)
 
+    def test_write_static_snapshots_chunks_oversized_graph_and_search_payloads(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            budget = 900
+            export_from_giin.write_static_snapshots(
+                [self.meta],
+                self.nodes,
+                self.edges,
+                static_dir=tmpdir,
+                target='public',
+                anonymize_individuals=True,
+                max_chunk_bytes=budget,
+            )
+
+            expected_t2_nodes = [n['node_id'] for n in self.nodes if n.get('node_type') not in ('other_income', 'other_expense') and int(n.get('lod_tier') or 3) == 2]
+            expected_t2_edges = [e['edge_id'] for e in self.edges if not str(e.get('source_id') or '').startswith('other_inc:') and not str(e.get('target_id') or '').startswith('other_exp:') and int(e.get('lod_tier') or 3) == 2]
+            self.assertGreater(len(expected_t2_nodes), 0)
+
+            with open(os.path.join(tmpdir, 'graph_R7_t2.json'), 'r', encoding='utf-8') as f:
+                t2_manifest = json.load(f)
+            self.assertIn('chunks', t2_manifest)
+            self.assertGreater(len(t2_manifest['chunks']), 1)
+
+            reconstructed_nodes = []
+            reconstructed_edges = []
+            for fn in t2_manifest['chunks']:
+                chunk_path = os.path.join(tmpdir, fn)
+                self.assertTrue(os.path.exists(chunk_path))
+                self.assertLessEqual(os.path.getsize(chunk_path), budget)
+                with open(chunk_path, 'r', encoding='utf-8') as f:
+                    part = json.load(f)
+                nid_idx = part['node_cols'].index('node_id')
+                eid_idx = part['edge_cols'].index('edge_id')
+                reconstructed_nodes.extend(row[nid_idx] for row in part['nodes'])
+                reconstructed_edges.extend(row[eid_idx] for row in part['edges'])
+            self.assertEqual(set(reconstructed_nodes), set(expected_t2_nodes))
+            self.assertEqual(set(reconstructed_edges), set(expected_t2_edges))
+
+            expected_search_ids = [n['node_id'] for n in self.nodes if n.get('node_type') not in ('other_income', 'other_expense')]
+            with open(os.path.join(tmpdir, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
+                s_manifest = json.load(f)
+            self.assertIn('chunks', s_manifest)
+            self.assertGreater(len(s_manifest['chunks']), 1)
+            reconstructed_search_ids = []
+            for fn in s_manifest['chunks']:
+                chunk_path = os.path.join(tmpdir, fn)
+                self.assertTrue(os.path.exists(chunk_path))
+                self.assertLessEqual(os.path.getsize(chunk_path), budget)
+                with open(chunk_path, 'r', encoding='utf-8') as f:
+                    spart = json.load(f)
+                sid_idx = spart['cols'].index('node_id')
+                reconstructed_search_ids.extend(row[sid_idx] for row in spart['rows'])
+            self.assertEqual(set(reconstructed_search_ids), set(expected_search_ids))
+
     def test_external_donors_do_not_inherit_recipient_party(self):
         self.assertEqual(self.node_map['corp:corp_funder']['party_name'], '')
         self.assertEqual(self.node_map['extorg:polorg_funder']['party_name'], '')
@@ -705,6 +758,121 @@ class FailFastGuardsTest(unittest.TestCase):
                 errors='replace',
             )
             self.assertNotEqual(proc2.returncode, 0)
+
+
+class SeedD1SplitQuotaTest(unittest.TestCase):
+    def test_write_sql_batches_orders_priority_waves_and_sanitizes_local_urls(self):
+        self.assertEqual(export_from_giin._safe_http_url('https://www.soumu.go.jp/a.pdf'), 'https://www.soumu.go.jp/a.pdf')
+        self.assertEqual(export_from_giin._safe_http_url(r'D:\dev\Giin\Reports\2025\a.pdf'), '')
+
+        conn = _create_entity_unified_db()
+        try:
+            meta, nodes, edges = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            with tempfile.TemporaryDirectory() as tmpd:
+                files = export_from_giin.write_sql_batches([meta], nodes, edges, tmpd, batch_size=3)
+                names = [os.path.basename(p) for p in files]
+                self.assertTrue(all(fn.startswith('seed_') and len(fn) == len('seed_00001.sql') for fn in names))
+                contents = []
+                for p in files:
+                    with open(p, 'r', encoding='utf-8') as rf:
+                        contents.append(rf.read())
+                combined_sql = '\n'.join(contents)
+                self.assertNotIn('DELETE FROM graph_edges;', combined_sql)
+                self.assertIn('INSERT OR REPLACE INTO meta_years', combined_sql)
+                self.assertIn('INSERT OR REPLACE INTO graph_nodes', combined_sql)
+                self.assertIn('INSERT OR REPLACE INTO graph_edges', combined_sql)
+                self.assertEqual(combined_sql.count('INTO graph_nodes'), len(nodes))
+                self.assertEqual(combined_sql.count('INTO graph_edges'), len(edges))
+
+                # Tier 1 nodes must appear in earlier SQL files than Tier 2/3 nodes
+                node_tiers_in_order = [
+                    ln for text in contents for ln in text.splitlines() if 'INTO graph_nodes' in ln
+                ]
+                t1_last = max((i for i, ln in enumerate(node_tiers_in_order) if ', 1, ' in ln), default=-1)
+                t3_first = min((i for i, ln in enumerate(node_tiers_in_order) if ', 3, ' in ln), default=len(node_tiers_in_order))
+                if t1_last >= 0 and t3_first < len(node_tiers_in_order):
+                    self.assertLess(t1_last, t3_first)
+        finally:
+            conn.close()
+
+    def test_seed_d1_splits_across_utc_days_and_resumes_idempotently(self):
+        import seed_d1
+
+        self.assertEqual(
+            seed_d1.parse_wrangler_json_rows_written(
+                'wrangler banner\n[{"results": [], "success": true, "meta": {"rows_written": 1234}}]\n'
+            ),
+            1234,
+        )
+        self.assertTrue(seed_d1.is_daily_write_limit_error('Your account has exceeded the daily write limit of 100000'))
+        self.assertFalse(seed_d1.is_daily_write_limit_error('UNIQUE constraint failed'))
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            with open(os.path.join(tmpd, 'manifest.json'), 'w', encoding='utf-8') as f:
+                json.dump({'target': 'public', 'anonymize_individuals': True}, f)
+            init_sql = os.path.join(tmpd, '0001_init.sql')
+            with open(init_sql, 'w', encoding='utf-8') as f:
+                f.write('CREATE TABLE IF NOT EXISTS meta_years(fiscal_year TEXT PRIMARY KEY);\n')
+
+            # 4 batches of 500 graph_nodes each (~1000 rows_written per batch)
+            for b in range(1, 5):
+                bf = os.path.join(tmpd, f'seed_{b:05d}.sql')
+                with open(bf, 'w', encoding='utf-8') as f:
+                    for k in range(500):
+                        f.write(f"INSERT OR REPLACE INTO graph_nodes VALUES ('R7', 'n:{b}:{k}');\n")
+
+            state_path = os.path.join(tmpd, '.remote_seed_state.json')
+            executed = []
+
+            def fake_runner(db_name: str, sql_path: str, remote: bool):
+                executed.append((db_name, os.path.basename(sql_path), remote))
+                if os.path.basename(sql_path) == '0001_init.sql':
+                    return True, 12, ''
+                return True, 1000, ''
+
+            # Day 1: max_writes=2500 -> init (12) + batch 1 (1000) + batch 2 (1000) = 2012 writes; stops before batch 3
+            st1 = seed_d1.seed_batches(
+                db_name='fundmesh-db',
+                batches_dir=tmpd,
+                remote=True,
+                max_writes=2500,
+                state_file=state_path,
+                init_sql_path=init_sql,
+                sql_runner=fake_runner,
+                utc_date_provider=lambda: '2026-12-11',
+            )
+            self.assertEqual(st1['last_completed_index'], 2)
+            self.assertTrue(st1['init_applied'])
+            self.assertEqual(st1['total_d1_rows_written'], 2012)
+            self.assertEqual([x[1] for x in executed], ['0001_init.sql', 'seed_00001.sql', 'seed_00002.sql'])
+
+            # Same-day re-run with budget=2012 stops cleanly without running batch 3
+            executed.clear()
+            seed_d1.seed_batches(
+                db_name='fundmesh-db',
+                batches_dir=tmpd,
+                remote=True,
+                max_writes=2012,
+                state_file=state_path,
+                init_sql_path=init_sql,
+                sql_runner=fake_runner,
+                utc_date_provider=lambda: '2026-12-11',
+            )
+            self.assertEqual(executed, [])
+
+            # Day 2: resumes at batch 3 without re-applying 0001_init.sql and finishes batch 3 & 4
+            st2 = seed_d1.seed_batches(
+                db_name='fundmesh-db',
+                batches_dir=tmpd,
+                remote=True,
+                max_writes=2500,
+                state_file=state_path,
+                init_sql_path=init_sql,
+                sql_runner=fake_runner,
+                utc_date_provider=lambda: '2026-12-12',
+            )
+            self.assertEqual(st2['last_completed_index'], 4)
+            self.assertEqual([x[1] for x in executed], ['seed_00003.sql', 'seed_00004.sql'])
 
 
 if __name__ == '__main__':

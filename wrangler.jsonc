@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "fundmesh",
+  "account_id": "eb5442bafd2390c7ddc6752b9abac328",
   "main": "worker/index.ts",
   "compatibility_date": "2025-05-01",
   "observability": {
