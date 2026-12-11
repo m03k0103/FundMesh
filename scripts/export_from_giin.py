@@ -166,6 +166,14 @@ def _log_size(volume: int, lo: float, hi: float, scale: float = 1e9) -> float:
     return round(lo + (hi - lo) * max(0.0, ratio), 2)
 
 
+_SAFE_HTTP_URL_RE = re.compile(r'^https?://', re.IGNORECASE)
+
+
+def _safe_http_url(val: Any) -> str:
+    s = str(val or '').strip()
+    return s if (s and _SAFE_HTTP_URL_RE.match(s)) else ''
+
+
 def _sql_str(val: Any) -> str:
     if val is None:
         return "''"
@@ -869,11 +877,15 @@ def build_graph_for_year(
                 'diet_member_id': kwargs.get('diet_member_id', ''),
                 'house': kwargs.get('house', ''),
                 'source_pdf_name': kwargs.get('source_pdf_name', ''),
-                'source_pdf_url': kwargs.get('source_pdf_url', ''),
+                'source_pdf_url': _safe_http_url(kwargs.get('source_pdf_url', '')),
             }
         else:
             n = nodes[nid]
             n['lod_tier'] = min(n['lod_tier'], kwargs.get('lod_tier', 3))
+            if not n['source_pdf_url']:
+                safe_url = _safe_http_url(kwargs.get('source_pdf_url', ''))
+                if safe_url:
+                    n['source_pdf_url'] = safe_url
             if not n['party_name'] and kwargs.get('party_name'):
                 n['party_name'] = kwargs['party_name']
             in_pref = kwargs.get('prefecture') or ''
@@ -913,7 +925,7 @@ def build_graph_for_year(
                 'lod_tier': lod_tier,
                 'category': category,
                 'source_pdf_name': src_pdf,
-                'source_pdf_url': src_pdf_url,
+                'source_pdf_url': _safe_http_url(src_pdf_url),
             }
 
     # Rank active orgs by volume to assign lod_tier=1 to top 120 or >= 5M yen or having expense details
@@ -1206,7 +1218,7 @@ def write_sql_batches(
     all_nodes: List[Dict[str, Any]],
     all_edges: List[Dict[str, Any]],
     out_dir: str,
-    batch_size: int = 1500,
+    batch_size: int = 500,
 ) -> List[str]:
     os.makedirs(out_dir, exist_ok=True)
     for fn in os.listdir(out_dir):
@@ -1219,52 +1231,111 @@ def write_sql_batches(
     def emit(stmts: List[str]):
         nonlocal idx
         idx += 1
-        path = os.path.join(out_dir, f'seed_{idx:03d}.sql')
+        path = os.path.join(out_dir, f'seed_{idx:05d}.sql')
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write('\n'.join(stmts) + '\n')
         files.append(path)
 
-    # Batch 1: clear + meta_years
-    init_stmts = [
-        'DELETE FROM graph_edges;',
-        'DELETE FROM graph_nodes;',
-        'DELETE FROM meta_years;',
-    ]
+    # Batch 1: idempotent meta_years upsert (tables are recreated by 0001_init.sql)
+    init_stmts = []
     for m in metas:
         init_stmts.append(
-            f"INSERT INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
+            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
             f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
         )
-    emit(init_stmts)
+    if init_stmts:
+        emit(init_stmts)
 
-    # Node batches
-    for i in range(0, len(all_nodes), batch_size):
-        chunk = all_nodes[i:i + batch_size]
-        stmts = []
-        for n in chunk:
-            stmts.append(
-                "INSERT INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
-                "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url) VALUES ("
-                f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
-                f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
-                f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
-                f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
-                f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])});"
-            )
-        emit(stmts)
+    # Order rows into 3 LOD-priority waves so Tier 1 hubs + 1-hop neighbors seed first
+    tier1_orgs = {
+        (str(n['fiscal_year']), str(n['node_id']))
+        for n in all_nodes
+        if str(n['node_id']).startswith('org:') and int(n.get('lod_tier') or 3) == 1
+    }
+    tier2_orgs = {
+        (str(n['fiscal_year']), str(n['node_id']))
+        for n in all_nodes
+        if str(n['node_id']).startswith('org:') and int(n.get('lod_tier') or 3) == 2
+    }
 
-    # Edge batches
-    for i in range(0, len(all_edges), batch_size):
-        chunk = all_edges[i:i + batch_size]
-        stmts = []
-        for e in chunk:
-            stmts.append(
-                "INSERT INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url) VALUES ("
-                f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
-                f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
-                f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])});"
-            )
-        emit(stmts)
+    def _node_wave(n: Dict[str, Any]) -> int:
+        fy = str(n['fiscal_year'])
+        nid = str(n['node_id'])
+        if n.get('node_type') in ('other_income', 'other_expense') and ':' in nid:
+            parent = f"org:{nid.split(':', 1)[1]}"
+            if (fy, parent) in tier1_orgs:
+                return 1
+            if (fy, parent) in tier2_orgs:
+                return 2
+            return 3
+        lod = int(n.get('lod_tier') or 3)
+        return 1 if lod == 1 else (2 if lod == 2 else 3)
+
+    def _edge_wave(e: Dict[str, Any]) -> int:
+        fy = str(e['fiscal_year'])
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        if src.startswith('other_inc:'):
+            parent = f"org:{src.split(':', 1)[1]}"
+            return 1 if (fy, parent) in tier1_orgs else (2 if (fy, parent) in tier2_orgs else 3)
+        if tgt.startswith('other_exp:'):
+            parent = f"org:{tgt.split(':', 1)[1]}"
+            return 1 if (fy, parent) in tier1_orgs else (2 if (fy, parent) in tier2_orgs else 3)
+        lod = int(e.get('lod_tier') or 3)
+        return 1 if lod == 1 else (2 if lod == 2 else 3)
+
+    wave_nodes: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: []}
+    for n in all_nodes:
+        wave_nodes[_node_wave(n)].append(n)
+    wave_edges: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: []}
+    for e in all_edges:
+        wave_edges[_edge_wave(e)].append(e)
+
+    assert sum(len(v) for v in wave_nodes.values()) == len(all_nodes)
+    assert sum(len(v) for v in wave_edges.values()) == len(all_edges)
+
+    def _emit_nodes(rows: List[Dict[str, Any]]) -> None:
+        ordered = sorted(
+            rows,
+            key=lambda n: (-int(n.get('total_volume') or 0), str(n['fiscal_year']), str(n['node_id'])),
+        )
+        for i in range(0, len(ordered), batch_size):
+            chunk = ordered[i:i + batch_size]
+            stmts = []
+            for n in chunk:
+                stmts.append(
+                    "INSERT OR REPLACE INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
+                    "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url) VALUES ("
+                    f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
+                    f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
+                    f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
+                    f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
+                    f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])});"
+                )
+            emit(stmts)
+
+    def _emit_edges(rows: List[Dict[str, Any]]) -> None:
+        ordered = sorted(
+            rows,
+            key=lambda e: (-int(e.get('amount') or 0), str(e['fiscal_year']), str(e['edge_id'])),
+        )
+        for i in range(0, len(ordered), batch_size):
+            chunk = ordered[i:i + batch_size]
+            stmts = []
+            for e in chunk:
+                stmts.append(
+                    "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url) VALUES ("
+                    f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
+                    f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
+                    f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])});"
+                )
+            emit(stmts)
+
+    for w in (1, 2, 3):
+        if wave_nodes[w]:
+            _emit_nodes(wave_nodes[w])
+        if wave_edges[w]:
+            _emit_edges(wave_edges[w])
 
     return files
 
@@ -1611,6 +1682,8 @@ def main():
                     'years': [m['fiscal_year'] for m in metas],
                     'total_nodes': len(all_nodes),
                     'total_edges': len(all_edges),
+                    'batch_count': sql_count,
+                    'batch_size': 500,
                 },
                 f,
                 ensure_ascii=False,

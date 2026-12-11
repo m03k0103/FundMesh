@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
     source_pdf_name TEXT NOT NULL DEFAULT '',
     source_pdf_url TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (fiscal_year, node_id)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS graph_edges (
     fiscal_year TEXT NOT NULL,
@@ -53,14 +53,10 @@ CREATE TABLE IF NOT EXISTS graph_edges (
     source_pdf_name TEXT NOT NULL DEFAULT '',
     source_pdf_url TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (fiscal_year, edge_id)
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_nodes_fy_lod ON graph_nodes(fiscal_year, lod_tier, total_volume DESC);
-CREATE INDEX IF NOT EXISTS idx_nodes_fy_party ON graph_nodes(fiscal_year, party_name);
-CREATE INDEX IF NOT EXISTS idx_nodes_fy_type ON graph_nodes(fiscal_year, node_type);
-CREATE INDEX IF NOT EXISTS idx_nodes_fy_label ON graph_nodes(fiscal_year, label);
 
 CREATE INDEX IF NOT EXISTS idx_edges_fy_lod ON graph_edges(fiscal_year, lod_tier, amount DESC);
 CREATE INDEX IF NOT EXISTS idx_edges_fy_src ON graph_edges(fiscal_year, source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_fy_tgt ON graph_edges(fiscal_year, target_id);
-CREATE INDEX IF NOT EXISTS idx_edges_fy_type ON graph_edges(fiscal_year, edge_type, amount DESC);
