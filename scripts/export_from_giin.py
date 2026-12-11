@@ -1219,6 +1219,7 @@ def write_sql_batches(
     all_edges: List[Dict[str, Any]],
     out_dir: str,
     batch_size: int = 500,
+    mvp_write_budget: int = 88_000,
 ) -> List[str]:
     os.makedirs(out_dir, exist_ok=True)
     for fn in os.listdir(out_dir):
@@ -1235,64 +1236,6 @@ def write_sql_batches(
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write('\n'.join(stmts) + '\n')
         files.append(path)
-
-    # Batch 1: idempotent meta_years upsert (tables are recreated by 0001_init.sql)
-    init_stmts = []
-    for m in metas:
-        init_stmts.append(
-            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
-            f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
-        )
-    if init_stmts:
-        emit(init_stmts)
-
-    # Order rows into 3 LOD-priority waves so Tier 1 hubs + 1-hop neighbors seed first
-    tier1_orgs = {
-        (str(n['fiscal_year']), str(n['node_id']))
-        for n in all_nodes
-        if str(n['node_id']).startswith('org:') and int(n.get('lod_tier') or 3) == 1
-    }
-    tier2_orgs = {
-        (str(n['fiscal_year']), str(n['node_id']))
-        for n in all_nodes
-        if str(n['node_id']).startswith('org:') and int(n.get('lod_tier') or 3) == 2
-    }
-
-    def _node_wave(n: Dict[str, Any]) -> int:
-        fy = str(n['fiscal_year'])
-        nid = str(n['node_id'])
-        if n.get('node_type') in ('other_income', 'other_expense') and ':' in nid:
-            parent = f"org:{nid.split(':', 1)[1]}"
-            if (fy, parent) in tier1_orgs:
-                return 1
-            if (fy, parent) in tier2_orgs:
-                return 2
-            return 3
-        lod = int(n.get('lod_tier') or 3)
-        return 1 if lod == 1 else (2 if lod == 2 else 3)
-
-    def _edge_wave(e: Dict[str, Any]) -> int:
-        fy = str(e['fiscal_year'])
-        src = str(e.get('source_id') or '')
-        tgt = str(e.get('target_id') or '')
-        if src.startswith('other_inc:'):
-            parent = f"org:{src.split(':', 1)[1]}"
-            return 1 if (fy, parent) in tier1_orgs else (2 if (fy, parent) in tier2_orgs else 3)
-        if tgt.startswith('other_exp:'):
-            parent = f"org:{tgt.split(':', 1)[1]}"
-            return 1 if (fy, parent) in tier1_orgs else (2 if (fy, parent) in tier2_orgs else 3)
-        lod = int(e.get('lod_tier') or 3)
-        return 1 if lod == 1 else (2 if lod == 2 else 3)
-
-    wave_nodes: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: []}
-    for n in all_nodes:
-        wave_nodes[_node_wave(n)].append(n)
-    wave_edges: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: []}
-    for e in all_edges:
-        wave_edges[_edge_wave(e)].append(e)
-
-    assert sum(len(v) for v in wave_nodes.values()) == len(all_nodes)
-    assert sum(len(v) for v in wave_edges.values()) == len(all_edges)
 
     def _emit_nodes(rows: List[Dict[str, Any]]) -> None:
         ordered = sorted(
@@ -1331,11 +1274,229 @@ def write_sql_batches(
                 )
             emit(stmts)
 
-    for w in (1, 2, 3):
-        if wave_nodes[w]:
-            _emit_nodes(wave_nodes[w])
-        if wave_edges[w]:
-            _emit_edges(wave_edges[w])
+    # Batch 1: idempotent meta_years upsert (tables are recreated by 0001_init.sql)
+    init_stmts = []
+    for m in metas:
+        init_stmts.append(
+            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
+            f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
+        )
+    if init_stmts:
+        emit(init_stmts)
+
+    node_map: Dict[Tuple[str, str], Dict[str, Any]] = {
+        (str(n['fiscal_year']), str(n['node_id'])): n for n in all_nodes
+    }
+    edge_map: Dict[Tuple[str, str], Dict[str, Any]] = {
+        (str(e['fiscal_year']), str(e['edge_id'])): e for e in all_edges
+    }
+
+    emitted_nodes: set[Tuple[str, str]] = set()
+    emitted_edges: set[Tuple[str, str]] = set()
+
+    # Wave 0: Self-contained MVP Core (parties + politicians + diet-linked/party/top orgs + affiliations + top flows)
+    budget = max(0, int(mvp_write_budget))
+    w0_node_keys: set[Tuple[str, str]] = set()
+    w0_edge_keys: set[Tuple[str, str]] = set()
+
+    def _add_w0_node(nk: Tuple[str, str]) -> bool:
+        if nk in w0_node_keys or nk not in node_map:
+            return nk in w0_node_keys
+        if 2 * (len(w0_node_keys) + 1) + 4 * len(w0_edge_keys) > budget:
+            return False
+        w0_node_keys.add(nk)
+        return True
+
+    def _try_add_edge_to_w0(e: Dict[str, Any]) -> bool:
+        fy = str(e['fiscal_year'])
+        ek = (fy, str(e['edge_id']))
+        if ek in w0_edge_keys:
+            return True
+        sk = (fy, str(e['source_id']))
+        tk = (fy, str(e['target_id']))
+        new_n = 0
+        if sk in node_map and sk not in w0_node_keys:
+            new_n += 1
+        if tk in node_map and tk not in w0_node_keys and tk != sk:
+            new_n += 1
+        if 2 * (len(w0_node_keys) + new_n) + 4 * (len(w0_edge_keys) + 1) > budget:
+            return False
+        if sk in node_map:
+            w0_node_keys.add(sk)
+        if tk in node_map:
+            w0_node_keys.add(tk)
+        w0_edge_keys.add(ek)
+        return True
+
+    # 0-A: parties & politicians (R7 then R6)
+    base_hub_keys = sorted(
+        (nk for nk, nd in node_map.items() if nd.get('node_type') in ('party', 'politician')),
+        key=lambda nk: (0 if nk[0] == 'R7' else 1, -int(node_map[nk].get('total_volume') or 0), nk[1]),
+    )
+    for nk in base_hub_keys:
+        _add_w0_node(nk)
+
+    # Identify diet-linked organizations, party HQ/fund orgs, and top 400 R7 / top 100 R6 orgs
+    diet_linked_orgs: set[Tuple[str, str]] = set()
+    for e in all_edges:
+        if e.get('edge_type') != 'affiliation':
+            continue
+        fy = str(e['fiscal_year'])
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        if src.startswith('pol:') and tgt.startswith('org:'):
+            diet_linked_orgs.add((fy, tgt))
+        elif tgt.startswith('pol:') and src.startswith('org:'):
+            diet_linked_orgs.add((fy, src))
+
+    mvp_org_candidates: set[Tuple[str, str]] = set(diet_linked_orgs)
+    for nk, nd in node_map.items():
+        if nk[1].startswith('org:') and nd.get('org_category') in ('政党', '政治資金団体'):
+            mvp_org_candidates.add(nk)
+    r7_top_orgs = sorted(
+        (nk for nk in node_map if nk[0] == 'R7' and nk[1].startswith('org:')),
+        key=lambda nk: (-int(node_map[nk].get('total_volume') or 0), nk[1]),
+    )[:400]
+    r6_top_orgs = sorted(
+        (nk for nk in node_map if nk[0] == 'R6' and nk[1].startswith('org:')),
+        key=lambda nk: (-int(node_map[nk].get('total_volume') or 0), nk[1]),
+    )[:100]
+    mvp_org_candidates.update(r7_top_orgs)
+    mvp_org_candidates.update(r6_top_orgs)
+
+    ordered_mvp_orgs = sorted(
+        (nk for nk in mvp_org_candidates if nk in node_map),
+        key=lambda nk: (
+            0 if nk[0] == 'R7' else 1,
+            0 if node_map[nk].get('org_category') in ('政党', '政治資金団体') else 1,
+            0 if nk in diet_linked_orgs else 1,
+            -int(node_map[nk].get('total_volume') or 0),
+            nk[1],
+        ),
+    )
+    for nk in ordered_mvp_orgs:
+        _add_w0_node(nk)
+
+    # Add affiliation edges between Wave 0 nodes
+    aff_edges = sorted(
+        (
+            e for e in all_edges
+            if e.get('edge_type') == 'affiliation'
+            and (str(e['fiscal_year']), str(e['source_id'])) in w0_node_keys
+            and (str(e['fiscal_year']), str(e['target_id'])) in w0_node_keys
+        ),
+        key=lambda e: (0 if str(e['fiscal_year']) == 'R7' else 1, -int(e.get('amount') or 0), str(e['edge_id'])),
+    )
+    for e in aff_edges:
+        _try_add_edge_to_w0(e)
+
+    # 0-B: Incident fund-flow & other_inc/other_exp edges for MVP orgs
+    incident_by_org: Dict[Tuple[str, str], List[Tuple[int, int, str, Dict[str, Any]]]] = defaultdict(list)
+    for e in all_edges:
+        if e.get('edge_type') == 'affiliation':
+            continue
+        fy = str(e['fiscal_year'])
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        amt = int(e.get('amount') or 0)
+        eid = str(e['edge_id'])
+        if src.startswith('other_inc:'):
+            ok = (fy, f"org:{src.split(':', 1)[1]}")
+            if ok in w0_node_keys:
+                incident_by_org[ok].append((0, -amt, eid, e))
+        elif tgt.startswith('other_exp:'):
+            ok = (fy, f"org:{tgt.split(':', 1)[1]}")
+            if ok in w0_node_keys:
+                incident_by_org[ok].append((0, -amt, eid, e))
+        else:
+            if (fy, src) in w0_node_keys:
+                incident_by_org[(fy, src)].append((1, -amt, eid, e))
+            if (fy, tgt) in w0_node_keys and tgt != src:
+                incident_by_org[(fy, tgt)].append((1, -amt, eid, e))
+
+    org_edge_queues: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    max_q_len = 0
+    for ok in ordered_mvp_orgs:
+        if ok not in w0_node_keys:
+            continue
+        items = incident_by_org.get(ok)
+        if not items:
+            continue
+        items.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
+        org_edge_queues[ok] = [tup[3] for tup in items]
+        if len(items) > max_q_len:
+            max_q_len = len(items)
+
+    # Give top 250 MVP orgs their first 15 flows/other_*, then round-robin to fill Wave 0 budget
+    active_mvp_orgs = [ok for ok in ordered_mvp_orgs if ok in org_edge_queues]
+    for ok in active_mvp_orgs[:250]:
+        for e in org_edge_queues[ok][:15]:
+            _try_add_edge_to_w0(e)
+
+    if active_mvp_orgs and max_q_len > 0:
+        for r_idx in range(max_q_len):
+            added_any = False
+            budget_full = False
+            for ok in active_mvp_orgs:
+                q = org_edge_queues[ok]
+                if r_idx < len(q):
+                    if _try_add_edge_to_w0(q[r_idx]):
+                        added_any = True
+                    elif 2 * len(w0_node_keys) + 4 * len(w0_edge_keys) + 4 > budget:
+                        budget_full = True
+                        break
+            if budget_full or not added_any:
+                break
+
+    if w0_node_keys:
+        _emit_nodes([node_map[nk] for nk in w0_node_keys])
+        emitted_nodes.update(w0_node_keys)
+    if w0_edge_keys:
+        _emit_edges([edge_map[ek] for ek in w0_edge_keys])
+        emitted_edges.update(w0_edge_keys)
+
+    # Waves 1..3: Interleave remaining edges in 2,500-edge slices with their endpoint nodes
+    def _rem_edge_priority(e: Dict[str, Any]) -> Tuple[int, int, str, str]:
+        lod = int(e.get('lod_tier') or 3)
+        fy = str(e['fiscal_year'])
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        if lod == 1 or fy == 'R6' or src.startswith('other_inc:') or tgt.startswith('other_exp:'):
+            wave = 0
+        elif lod == 2:
+            wave = 1
+        else:
+            wave = 2
+        return (wave, -int(e.get('amount') or 0), fy, str(e['edge_id']))
+
+    remaining_edges = sorted(
+        (edge_map[ek] for ek in edge_map if ek not in emitted_edges),
+        key=_rem_edge_priority,
+    )
+    edge_slice_size = 2500
+    for i in range(0, len(remaining_edges), edge_slice_size):
+        eslice = remaining_edges[i:i + edge_slice_size]
+        needed_nodes: List[Dict[str, Any]] = []
+        for e in eslice:
+            fy = str(e['fiscal_year'])
+            for nid_col in ('source_id', 'target_id'):
+                nk = (fy, str(e[nid_col]))
+                if nk in node_map and nk not in emitted_nodes:
+                    emitted_nodes.add(nk)
+                    needed_nodes.append(node_map[nk])
+        if needed_nodes:
+            _emit_nodes(needed_nodes)
+        _emit_edges(eslice)
+        for e in eslice:
+            emitted_edges.add((str(e['fiscal_year']), str(e['edge_id'])))
+
+    remaining_isolated = [node_map[nk] for nk in node_map if nk not in emitted_nodes]
+    if remaining_isolated:
+        _emit_nodes(remaining_isolated)
+        emitted_nodes.update((str(n['fiscal_year']), str(n['node_id'])) for n in remaining_isolated)
+
+    assert len(emitted_nodes) == len(all_nodes), f'Node mismatch: {len(emitted_nodes)} != {len(all_nodes)}'
+    assert len(emitted_edges) == len(all_edges), f'Edge mismatch: {len(emitted_edges)} != {len(all_edges)}'
 
     return files
 

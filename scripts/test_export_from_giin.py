@@ -762,6 +762,7 @@ class FailFastGuardsTest(unittest.TestCase):
 
 class SeedD1SplitQuotaTest(unittest.TestCase):
     def test_write_sql_batches_orders_priority_waves_and_sanitizes_local_urls(self):
+        import re
         self.assertEqual(export_from_giin._safe_http_url('https://www.soumu.go.jp/a.pdf'), 'https://www.soumu.go.jp/a.pdf')
         self.assertEqual(export_from_giin._safe_http_url(r'D:\dev\Giin\Reports\2025\a.pdf'), '')
 
@@ -784,14 +785,30 @@ class SeedD1SplitQuotaTest(unittest.TestCase):
                 self.assertEqual(combined_sql.count('INTO graph_nodes'), len(nodes))
                 self.assertEqual(combined_sql.count('INTO graph_edges'), len(edges))
 
-                # Tier 1 nodes must appear in earlier SQL files than Tier 2/3 nodes
-                node_tiers_in_order = [
-                    ln for text in contents for ln in text.splitlines() if 'INTO graph_nodes' in ln
-                ]
-                t1_last = max((i for i, ln in enumerate(node_tiers_in_order) if ', 1, ' in ln), default=-1)
-                t3_first = min((i for i, ln in enumerate(node_tiers_in_order) if ', 3, ' in ln), default=len(node_tiers_in_order))
-                if t1_last >= 0 and t3_first < len(node_tiers_in_order):
-                    self.assertLess(t1_last, t3_first)
+                # Verify Wave 0 MVP-first interleaving with a tight write budget
+                tmp_mvp = os.path.join(tmpd, 'mvp_tight')
+                files_mvp = export_from_giin.write_sql_batches(
+                    [meta], nodes, edges, tmp_mvp, batch_size=2, mvp_write_budget=30
+                )
+                seen_nodes = set()
+                seen_edges_order = []
+                for p in files_mvp:
+                    with open(p, 'r', encoding='utf-8') as rf:
+                        for ln in rf:
+                            m_n = re.search(r"INTO graph_nodes .*? VALUES \('([^']*)', '([^']*)'", ln)
+                            if m_n:
+                                seen_nodes.add((m_n.group(1), m_n.group(2)))
+                            m_e = re.search(
+                                r"INTO graph_edges .*? VALUES \('([^']*)', '([^']*)', '([^']*)', '([^']*)', '([^']*)'",
+                                ln,
+                            )
+                            if m_e:
+                                fy, _eid, src, tgt, _et = m_e.groups()
+                                self.assertIn((fy, src), seen_nodes)
+                                self.assertIn((fy, tgt), seen_nodes)
+                                seen_edges_order.append(ln)
+                self.assertEqual(len(seen_nodes), len(nodes))
+                self.assertEqual(len(seen_edges_order), len(edges))
         finally:
             conn.close()
 
