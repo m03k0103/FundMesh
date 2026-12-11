@@ -1,9 +1,17 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "fundmesh",
-  "account_id": "eb5442bafd2390c7ddc6752b9abac328",
+  "account_id": "56476b4eff7b54bae6b3b2a58ec888a2",
   "main": "worker/index.ts",
   "compatibility_date": "2025-05-01",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "fundmesh.sibw.dev",
+      "zone_name": "sibw.dev",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true
   },
@@ -17,7 +25,7 @@
     {
       "binding": "DB",
       "database_name": "fundmesh-db",
-      "database_id": "7541569a-704f-457a-89c8-0bd2da4e0124"
+      "database_id": "80382317-f9df-4dd7-a292-743e78bca65e"
     }
   ]
 }
