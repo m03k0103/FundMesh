@@ -454,14 +454,44 @@ class ExportFromGiinTest(unittest.TestCase):
         self.assertLessEqual(multi_donor['x'], export_from_giin.BAND_LEFT_MULTI[1])
         self.assertLess(single_donor['x'], multi_donor['x'])
 
-        # Single expense edge recipient placed in BAND_RIGHT_SINGLE, multi-edge recipient placed in BAND_RIGHT_MULTI
-        single_rec = next(n for n in self.nodes if n['label'] == '大阪印刷株式会社')
-        multi_rec = next(n for n in self.nodes if n['label'] == '株式会社印刷センター')
-        self.assertGreaterEqual(single_rec['x'], export_from_giin.BAND_RIGHT_SINGLE[0])
-        self.assertLessEqual(single_rec['x'], export_from_giin.BAND_RIGHT_SINGLE[1])
-        self.assertGreaterEqual(multi_rec['x'], export_from_giin.BAND_RIGHT_MULTI[0])
-        self.assertLessEqual(multi_rec['x'], export_from_giin.BAND_RIGHT_MULTI[1])
-        self.assertGreater(single_rec['x'], multi_rec['x'])
+        # Pure recipients placed in unified New Layer 4 (BAND_RIGHT) with higher income further left
+        lower_rec = next(n for n in self.nodes if n['label'] == '大阪印刷株式会社')
+        higher_rec = next(n for n in self.nodes if n['label'] == '株式会社印刷センター')
+        self.assertGreaterEqual(lower_rec['x'], export_from_giin.BAND_RIGHT[0])
+        self.assertLessEqual(lower_rec['x'], export_from_giin.BAND_RIGHT[1])
+        self.assertGreaterEqual(higher_rec['x'], export_from_giin.BAND_RIGHT[0])
+        self.assertLessEqual(higher_rec['x'], export_from_giin.BAND_RIGHT[1])
+        self.assertLess(higher_rec['x'], lower_rec['x'])
+
+    def test_merged_right_band_orders_by_income_then_edge_count(self):
+        conn = _create_mock_giin_db()
+        try:
+            conn.executemany(
+                'INSERT INTO expense_details VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [
+                    (10, 101, '民間企業', None, '高額1本株式会社', '東京都', '政治活動費', '組織活動費', 0, 5_000_000, 'r101.pdf', 'org101.pdf'),
+                    (11, 101, '民間企業', None, '中額複数株式会社', '東京都', '政治活動費', '組織活動費', 0, 200_000, 'r101.pdf', 'org101.pdf'),
+                    (12, 102, '民間企業', None, '中額複数株式会社', '東京都', '政治活動費', '組織活動費', 0, 200_000, 'r102.pdf', 'org102.pdf'),
+                    (13, 103, '民間企業', None, '中額複数株式会社', '東京都', '政治活動費', '組織活動費', 0, 200_000, 'r103.pdf', 'org103.pdf'),
+                    (14, 101, '民間企業', None, '中額単発株式会社', '東京都', '政治活動費', '組織活動費', 0, 600_000, 'r101.pdf', 'org101.pdf'),
+                    (15, 101, '民間企業', None, '少額1本株式会社', '東京都', '政治活動費', '組織活動費', 0, 50_000, 'r101.pdf', 'org101.pdf'),
+                ],
+            )
+            conn.commit()
+            _m, rnodes, _e = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            by_label = {n['label']: n for n in rnodes}
+            high_1 = by_label['高額1本株式会社']
+            mid_multi = by_label['中額複数株式会社']
+            mid_single = by_label['中額単発株式会社']
+            low_1 = by_label['少額1本株式会社']
+            for nd in (high_1, mid_multi, mid_single, low_1):
+                self.assertGreaterEqual(nd['x'], export_from_giin.BAND_RIGHT[0])
+                self.assertLessEqual(nd['x'], export_from_giin.BAND_RIGHT[1])
+            self.assertLess(high_1['x'], mid_multi['x'])
+            self.assertLess(mid_multi['x'], mid_single['x'])
+            self.assertLess(mid_single['x'], low_1['x'])
+        finally:
+            conn.close()
 
     def test_no_four_plus_overlaps_on_dense_tier12_cluster(self):
         dense_conn = _create_mock_giin_db()

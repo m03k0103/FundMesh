@@ -22,12 +22,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
 
-# 5-band layout X ranges (3x wider horizontally; inter-band gap = 120, Y lanes unchanged)
+# 4-band layout X ranges (left bands + center + unified right band ordered by income & edge count)
 BAND_LEFT_SINGLE = (-5400.0, -3360.0)
 BAND_LEFT_MULTI = (-3240.0, -2520.0)
 BAND_CENTER = (-2400.0, 2400.0)
-BAND_RIGHT_MULTI = (2520.0, 4500.0)
-BAND_RIGHT_SINGLE = (4620.0, 9600.0)
+BAND_RIGHT = (2520.0, 9600.0)
 
 
 def resolve_giin_dir(giin_dir: Optional[str] = None) -> str:
@@ -366,8 +365,7 @@ def apply_five_band_layout(
     center_nodes: List[Dict[str, Any]] = [
         n for n in nodes.values() if n['node_type'] in ('party', 'politician', 'organization')
     ]
-    right_multi_nodes: List[Dict[str, Any]] = []
-    right_single_nodes: List[Dict[str, Any]] = []
+    right_nodes: List[Dict[str, Any]] = []
 
     for nid, n in nodes.items():
         if n['node_type'] in ('party', 'politician', 'organization'):
@@ -393,7 +391,7 @@ def apply_five_band_layout(
             n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
             n['x'] = round(2760.0 + math.cos(ang) * 90.0, 2)
             n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            right_multi_nodes.append(n)
+            right_nodes.append(n)
         else:
             if n['node_type'] == 'corp':
                 n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
@@ -415,16 +413,15 @@ def apply_five_band_layout(
                     n['y'] = round(cy + jitter_y, 2)
                     left_multi_nodes.append(n)
             elif is_pure_recipient:
-                if expense_edge_count.get(nid, 0) == 1:
-                    base_x = 9300.0 - vol_ratio * 4350.0
-                    n['x'] = round(max(4740.0, min(9480.0, base_x + jitter_x * 1.6)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    right_single_nodes.append(n)
-                else:
-                    base_x = 4320.0 - vol_ratio * 1620.0
-                    n['x'] = round(max(2580.0, min(4440.0, base_x + jitter_x)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    right_multi_nodes.append(n)
+                # New Layer 4 (BAND_RIGHT): higher income further left; ties broken by higher edge count further left
+                inc_log = math.log10(max(1_000, int(n['total_in'])))
+                inc_ratio = (min(9.0, max(3.0, inc_log)) - 3.0) / 6.0
+                deg = max(1, expense_edge_count.get(nid, 1))
+                deg_ratio = min(1.0, math.log10(deg) / 2.0)
+                base_x = 9420.0 - inc_ratio * 6200.0 - deg_ratio * 620.0
+                n['x'] = round(max(2580.0, min(9520.0, base_x + math.cos(ang) * 20.0)), 2)
+                n['y'] = round(cy + jitter_y, 2)
+                right_nodes.append(n)
             else:
                 # Political orgs (even single-sided) and dual-role nodes stay in Center column
                 side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
@@ -453,8 +450,20 @@ def apply_five_band_layout(
 
         t12_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) in (1, 2)]
         t3_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) not in (1, 2)]
-        t12_nodes.sort(key=lambda nd: (-int(nd.get('total_volume') or 0), str(nd['node_id'])))
-        t3_nodes.sort(key=lambda nd: (-int(nd.get('total_volume') or 0), str(nd['node_id'])))
+        t12_nodes.sort(
+            key=lambda nd: (
+                -int(nd.get('total_volume') or 0),
+                -(income_edge_count.get(nd['node_id'], 0) + expense_edge_count.get(nd['node_id'], 0)),
+                str(nd['node_id']),
+            )
+        )
+        t3_nodes.sort(
+            key=lambda nd: (
+                -int(nd.get('total_volume') or 0),
+                -(income_edge_count.get(nd['node_id'], 0) + expense_edge_count.get(nd['node_id'], 0)),
+                str(nd['node_id']),
+            )
+        )
 
         grid: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = defaultdict(list)
         large_nodes: List[Tuple[float, float, float]] = []  # r > 16 (party hubs only)
@@ -613,8 +622,7 @@ def apply_five_band_layout(
     _pack_non_overlapping(left_single_nodes, BAND_LEFT_SINGLE[0], BAND_LEFT_SINGLE[1])
     _pack_non_overlapping(left_multi_nodes, BAND_LEFT_MULTI[0], BAND_LEFT_MULTI[1])
     _pack_non_overlapping(center_nodes, BAND_CENTER[0], BAND_CENTER[1], y_bounds_fn=_center_y_bounds)
-    _pack_non_overlapping(right_multi_nodes, BAND_RIGHT_MULTI[0], BAND_RIGHT_MULTI[1])
-    _pack_non_overlapping(right_single_nodes, BAND_RIGHT_SINGLE[0], BAND_RIGHT_SINGLE[1])
+    _pack_non_overlapping(right_nodes, BAND_RIGHT[0], BAND_RIGHT[1])
 
 
 def build_graph_for_year(
