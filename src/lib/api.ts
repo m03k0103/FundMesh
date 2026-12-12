@@ -131,6 +131,12 @@ export async function fetchMeta(): Promise<MetaResponse> {
   return res.json();
 }
 
+export function appendAll<T>(target: T[], items: readonly T[]): void {
+  for (let i = 0; i < items.length; i++) {
+    target.push(items[i]);
+  }
+}
+
 export async function fetchStaticGraphTier(
   year: string,
   lod: 1 | 2,
@@ -154,8 +160,8 @@ export async function fetchStaticGraphTier(
         return null;
       }
       const unpacked = unpackCompactGraph(chunk);
-      nodes.push(...unpacked.nodes);
-      edges.push(...unpacked.edges);
+      appendAll(nodes, unpacked.nodes);
+      appendAll(edges, unpacked.edges);
     }
     return { fiscal_year: payload.fiscal_year || year, lod: payload.lod ?? lod, nodes, edges };
   }
@@ -209,7 +215,7 @@ export async function preloadSearchIndex(year: string): Promise<GraphNodeRow[] |
         if (!chunk || !Array.isArray(chunk.cols) || !Array.isArray(chunk.rows)) {
           return null;
         }
-        rows.push(...unpackSearchIndex(chunk));
+        appendAll(rows, unpackSearchIndex(chunk));
       }
     } else {
       if (!('cols' in payload) || !Array.isArray(payload.cols) || !Array.isArray(payload.rows)) {

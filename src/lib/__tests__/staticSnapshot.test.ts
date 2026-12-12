@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  appendAll,
   fetchStaticGraphTier,
   filterSearchRows,
   preloadSearchIndex,
@@ -207,5 +208,14 @@ describe('staticSnapshot helpers', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('appends 200,000+ items via appendAll without throwing RangeError', () => {
+    const target: number[] = [];
+    const batch = Array.from({ length: 200_000 }, (_, i) => i);
+    appendAll(target, batch);
+    expect(target).toHaveLength(200_000);
+    expect(target[0]).toBe(0);
+    expect(target[199_999]).toBe(199_999);
   });
 });
