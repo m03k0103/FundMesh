@@ -149,10 +149,14 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           if (node === focusId) {
             res.highlighted = true;
             res.forceLabel = true;
+            res.zIndex = 3;
           } else {
-            if (!focusCacheRef.current.neighbors.has(node)) {
+            if (focusCacheRef.current.neighbors.has(node)) {
+              res.zIndex = 2;
+            } else {
               res.color = t === 'dark' ? 'rgba(51, 65, 85, 0.22)' : 'rgba(203, 213, 225, 0.32)';
               res.label = '';
+              res.zIndex = 0;
             }
             if (isHovered) {
               // Keep post-click display intact; only show the hovered node's name
@@ -212,6 +216,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           const tgt = raw ? raw.target_id : graph.target(edge);
           if (src === focusId || tgt === focusId) {
             res.size = Math.max((res.size as number) || 0.6, 0.8);
+            res.zIndex = 2;
             if (raw && raw.edge_type !== 'affiliation') {
               res.type = 'arrow';
             }
@@ -282,6 +287,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     syncFocusCache(focusId);
 
     renderer.setSetting('labelColor', { color: theme === 'dark' ? '#f8fafc' : '#0f172a' });
+    renderer.setSetting('zIndex', Boolean(selectedNodeId));
     renderer.refresh(isGraphUpdated ? undefined : { skipIndexation: true });
   }, [theme, filters, selectedNodeId, selectedEdgeId, graphRevision]);
 
