@@ -12,6 +12,9 @@
   --accent: #2563eb;
   --income-color: #0284c7;
   --expense-color: #e11d48;
+  --notice-bg: rgba(245, 158, 11, 0.14);
+  --notice-border: rgba(217, 119, 6, 0.45);
+  --notice-text: #92400e;
 }
 
 [data-theme="dark"] {
@@ -25,6 +28,9 @@
   --accent: #3b82f6;
   --income-color: #38bdf8;
   --expense-color: #fb7185;
+  --notice-bg: rgba(245, 158, 11, 0.16);
+  --notice-border: rgba(245, 158, 11, 0.45);
+  --notice-text: #fcd34d;
 }
 
 html,

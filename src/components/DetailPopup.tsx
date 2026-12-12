@@ -36,7 +36,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
     const src = getNodeById(selectedEdge.source_id);
     const tgt = getNodeById(selectedEdge.target_id);
     return (
-      <aside className="fixed top-20 right-4 z-30 w-80 sm:w-96 glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-110px)] overflow-y-auto">
+      <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-96 glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
         <div className="flex items-start justify-between gap-2 mb-3">
           <div>
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400">
@@ -121,7 +121,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   const affiliations = neighborEdges.filter((e) => e.edge_type === 'affiliation');
 
   return (
-    <aside className="fixed top-20 right-4 z-30 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-110px)] overflow-y-auto">
+    <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
       <div className="flex items-start justify-between gap-2 mb-3">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
