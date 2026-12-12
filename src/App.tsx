@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MultiDirectedGraph } from 'graphology';
 import type { FilterState, GraphEdgeRow, GraphNodeRow, MetaYear, ThemeMode } from './types/graph';
-import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors, fetchStaticGraphTier } from './lib/api';
+import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors, fetchStaticGraphTier, mergeNeighborEdges } from './lib/api';
 import { getEdgeColor, getEdgeSize } from './lib/format';
 import { HeaderBar } from './components/HeaderBar';
 import { GraphStage } from './components/GraphStage';
@@ -222,7 +222,18 @@ export const App: React.FC = () => {
     }
   }, [filters.fiscalYear, mergeIntoGraph, tier3Status, theme]);
 
-  // Fetch 1-hop neighbors from D1 when a node is selected
+  const collectLoadedIncidentEdges = useCallback((nodeId: string): GraphEdgeRow[] => {
+    const g = graphRef.current;
+    if (!g.hasNode(nodeId)) return [];
+    const result: GraphEdgeRow[] = [];
+    for (const edgeKey of g.edges(nodeId)) {
+      const raw = g.getEdgeAttribute(edgeKey, 'raw') as GraphEdgeRow | undefined;
+      if (raw) result.push(raw);
+    }
+    return result;
+  }, []);
+
+  // Fetch 1-hop neighbors from D1 when a node is selected (merged with already-loaded graph edges)
   useEffect(() => {
     if (!selectedNodeId) {
       setNeighborEdges([]);
@@ -232,16 +243,22 @@ export const App: React.FC = () => {
     let cancelled = false;
     setIsLoadingNeighbors(true);
     setNeighborOtherAmounts({ income: 0, expense: 0 });
+    setNeighborEdges(mergeNeighborEdges([], collectLoadedIncidentEdges(selectedNodeId)));
     fetchNodeNeighbors(filters.fiscalYear, selectedNodeId)
       .then((res) => {
         if (cancelled) return;
         const nodesToMerge = res.node ? [res.node, ...res.neighbors] : res.neighbors;
         mergeIntoGraph(nodesToMerge, res.edges, theme, true);
-        setNeighborEdges(res.edges);
+        setNeighborEdges(mergeNeighborEdges(res.edges, collectLoadedIncidentEdges(selectedNodeId)));
         setNeighborOtherAmounts({
           income: res.other_income_amount ?? 0,
           expense: res.other_expense_amount ?? 0,
         });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setNeighborEdges(mergeNeighborEdges([], collectLoadedIncidentEdges(selectedNodeId)));
+        }
       })
       .finally(() => {
         if (!cancelled) setIsLoadingNeighbors(false);
@@ -249,7 +266,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [selectedNodeId, filters.fiscalYear, mergeIntoGraph]);
+  }, [selectedNodeId, filters.fiscalYear, mergeIntoGraph, collectLoadedIncidentEdges]);
 
   const handleSelectSearchResult = useCallback(
     (node: GraphNodeRow) => {

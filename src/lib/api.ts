@@ -255,3 +255,20 @@ export async function fetchNodeNeighbors(year: string, nodeId: string): Promise<
   }
   return res.json();
 }
+
+export function mergeNeighborEdges(
+  apiEdges: readonly GraphEdgeRow[],
+  loadedEdges: readonly GraphEdgeRow[]
+): GraphEdgeRow[] {
+  const byId = new Map<string, GraphEdgeRow>();
+  const addEdge = (edge: GraphEdgeRow | undefined) => {
+    if (!edge || !edge.edge_id) return;
+    if (edge.source_id.endsWith('#other_in') || edge.target_id.endsWith('#other_out')) return;
+    if (!byId.has(edge.edge_id)) {
+      byId.set(edge.edge_id, edge);
+    }
+  };
+  for (const edge of apiEdges) addEdge(edge);
+  for (const edge of loadedEdges) addEdge(edge);
+  return Array.from(byId.values());
+}
