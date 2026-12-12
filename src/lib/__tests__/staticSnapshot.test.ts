@@ -4,6 +4,7 @@ import {
   fetchStaticGraphTier,
   filterSearchRows,
   mergeNeighborEdges,
+  partitionDetailEdges,
   preloadSearchIndex,
   unpackCompactGraph,
   unpackSearchIndex,
@@ -275,5 +276,79 @@ describe('staticSnapshot helpers', () => {
     const merged = mergeNeighborEdges(apiUpdated, loaded);
     expect(merged.map((e) => e.edge_id)).toEqual(['e_shared', 'e_api_only', 'e_loaded_only']);
     expect(merged[0].amount).toBe(750_000);
+  });
+
+  it('deduplicates same-source income and counterparty expense on organization detail popups while keeping unilateral flows', () => {
+    const mkNode = (node_id: string, node_type: 'organization' | 'corp') => ({
+      fiscal_year: 'R7',
+      node_id,
+      node_type,
+      label: node_id,
+      party_name: node_type === 'organization' ? '自民' : '',
+      color: '#D32F2F',
+      x: 0,
+      y: 0,
+      size: 6,
+      total_in: 100,
+      total_out: 100,
+      total_volume: 200,
+      lod_tier: 1,
+      org_category: node_type === 'organization' ? '資金管理団体' : '民間企業',
+      prefecture: '東京都',
+      occupation: '',
+      diet_member_id: '',
+      house: '',
+      source_pdf_name: '',
+      source_pdf_url: '',
+    });
+    const mkEdge = (
+      edge_id: string,
+      source_id: string,
+      target_id: string,
+      edge_type: 'income' | 'expense' | 'affiliation',
+      amount: number
+    ) => ({
+      fiscal_year: 'R7',
+      edge_id,
+      source_id,
+      target_id,
+      edge_type,
+      amount,
+      tx_count: 1,
+      lod_tier: 1,
+      category: '',
+      source_pdf_name: '',
+      source_pdf_url: '',
+      report_uid: 100,
+    });
+
+    const orgNode = mkNode(UID_ORG1, 'organization');
+    const edges = [
+      // Duplicate reported transfer from UID_ORG2 -> UID_ORG1 (receiver income + sender expense)
+      mkEdge('e_inc_dup', UID_ORG2, UID_ORG1, 'income', 18_000_000),
+      mkEdge('e_exp_dup', UID_ORG2, UID_ORG1, 'expense', 18_000_000),
+      // Unilateral counterparty expense (receiver report lacked income edge) -> kept
+      mkEdge('e_exp_unilateral', UID_CORP1, UID_ORG1, 'expense', 2_000_000),
+      // Duplicate outgoing transfer UID_ORG1 -> UID_CORP2
+      mkEdge('e_out_exp_dup', UID_ORG1, UID_CORP2, 'expense', 500_000),
+      mkEdge('e_out_inc_dup', UID_ORG1, UID_CORP2, 'income', 500_000),
+      // Unilateral counterparty income on outgoing -> kept
+      mkEdge('e_out_inc_unilateral', UID_ORG1, UID_CORP3, 'income', 300_000),
+      // Affiliation
+      mkEdge('e_aff', UID_POL1, UID_ORG1, 'affiliation', 1_000_000),
+    ];
+
+    const part = partitionDetailEdges(orgNode, edges);
+    expect(part.incoming.map((e) => e.edge_id)).toEqual(['e_inc_dup', 'e_exp_unilateral']);
+    expect(part.outgoing.map((e) => e.edge_id)).toEqual(['e_out_exp_dup', 'e_out_inc_unilateral']);
+    expect(part.affiliations.map((e) => e.edge_id)).toEqual(['e_aff']);
+
+    // Non-organization node preserves all incoming edges without filtering
+    const corpNode = mkNode(UID_CORP1, 'corp');
+    const corpPart = partitionDetailEdges(corpNode, [
+      mkEdge('e_c1', UID_ORG1, UID_CORP1, 'expense', 100_000),
+      mkEdge('e_c2', UID_ORG1, UID_CORP1, 'income', 100_000),
+    ]);
+    expect(corpPart.incoming.map((e) => e.edge_id)).toEqual(['e_c1', 'e_c2']);
   });
 });

@@ -272,3 +272,56 @@ export function mergeNeighborEdges(
   for (const edge of loadedEdges) addEdge(edge);
   return Array.from(byId.values());
 }
+
+export function partitionDetailEdges(
+  selectedNode: GraphNodeRow,
+  neighborEdges: readonly GraphEdgeRow[]
+): {
+  incoming: GraphEdgeRow[];
+  outgoing: GraphEdgeRow[];
+  affiliations: GraphEdgeRow[];
+} {
+  const affiliations: GraphEdgeRow[] = [];
+  const rawIncoming: GraphEdgeRow[] = [];
+  const rawOutgoing: GraphEdgeRow[] = [];
+
+  for (const e of neighborEdges) {
+    if (e.edge_type === 'affiliation') {
+      affiliations.push(e);
+      continue;
+    }
+    if (e.target_id === selectedNode.node_id) {
+      rawIncoming.push(e);
+    }
+    if (e.source_id === selectedNode.node_id) {
+      rawOutgoing.push(e);
+    }
+  }
+
+  let incoming: GraphEdgeRow[];
+  let outgoing: GraphEdgeRow[];
+
+  if (selectedNode.node_type === 'organization') {
+    const primaryIn = rawIncoming.filter((e) => e.edge_type === 'income');
+    const coveredSources = new Set(primaryIn.map((e) => e.source_id));
+    incoming = [
+      ...primaryIn,
+      ...rawIncoming.filter((e) => e.edge_type === 'expense' && !coveredSources.has(e.source_id)),
+    ];
+
+    const primaryOut = rawOutgoing.filter((e) => e.edge_type === 'expense');
+    const coveredTargets = new Set(primaryOut.map((e) => e.target_id));
+    outgoing = [
+      ...primaryOut,
+      ...rawOutgoing.filter((e) => e.edge_type === 'income' && !coveredTargets.has(e.target_id)),
+    ];
+  } else {
+    incoming = rawIncoming;
+    outgoing = rawOutgoing;
+  }
+
+  incoming.sort((a, b) => b.amount - a.amount);
+  outgoing.sort((a, b) => b.amount - a.amount);
+
+  return { incoming, outgoing, affiliations };
+}
