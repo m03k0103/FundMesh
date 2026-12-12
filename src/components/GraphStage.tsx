@@ -72,7 +72,9 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       hideEdgesOnMove: true,
       hideLabelsOnMove: true,
       zIndex: false,
-      labelRenderedSizeThreshold: 6,
+      itemSizesReference: 'positions',
+      zoomToSizeRatioFunction: (ratio: number) => ratio,
+      labelRenderedSizeThreshold: 4,
       labelDensity: 0.14,
       labelGridCellSize: 90,
       labelFont: 'Inter, Noto Sans JP, sans-serif',
@@ -121,7 +123,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         }
         context.restore();
       },
-      minCameraRatio: 0.04,
+      minCameraRatio: 0.002,
       maxCameraRatio: 6,
       nodeReducer: (node, data) => {
         const { filters: f, selectedNodeId: selId, theme: t } = stateRef.current;
@@ -203,9 +205,12 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           res.color = getEdgeColor(raw.edge_type, t);
         }
 
+        const baseWidth = ((res.size as number) || 0.5) * 10;
+        res.size = baseWidth;
+
         const focusId = selId || hoverNodeRef.current;
         if (selEdge && edge === selEdge) {
-          res.size = Math.max((res.size as number) || 0.8, 1.5);
+          res.size = Math.max(baseWidth * 1.8, 16);
           if (raw && raw.edge_type !== 'affiliation') {
             res.type = 'arrow';
           }
@@ -215,7 +220,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           const src = raw ? raw.source_id : graph.source(edge);
           const tgt = raw ? raw.target_id : graph.target(edge);
           if (src === focusId || tgt === focusId) {
-            res.size = Math.max((res.size as number) || 0.6, 0.8);
+            res.size = Math.max(baseWidth * 1.4, 12);
             res.zIndex = 2;
             if (raw && raw.edge_type !== 'affiliation') {
               res.type = 'arrow';
@@ -298,7 +303,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     const pos = renderer.getNodeDisplayData(focusNodeId);
     if (pos) {
       renderer.getCamera().animate(
-        { x: pos.x, y: pos.y, ratio: 0.22 },
+        { x: pos.x, y: pos.y, ratio: 0.08 },
         { duration: 500 }
       );
     }

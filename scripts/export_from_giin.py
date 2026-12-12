@@ -29,10 +29,10 @@ BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
 
 # 4-band layout X ranges (left bands + center + unified right band ordered by income & edge count)
-BAND_LEFT_SINGLE = (-5400.0, -3360.0)
-BAND_LEFT_MULTI = (-3240.0, -2520.0)
-BAND_CENTER = (-2400.0, 2400.0)
-BAND_RIGHT = (2520.0, 9600.0)
+BAND_LEFT_SINGLE = (-11880.0, -7392.0)
+BAND_LEFT_MULTI = (-7128.0, -5544.0)
+BAND_CENTER = (-5280.0, 5280.0)
+BAND_RIGHT = (5544.0, 21120.0)
 
 
 def resolve_giin_dir(giin_dir: Optional[str] = None) -> str:
@@ -307,7 +307,7 @@ def apply_five_band_layout(
         cur_top = y_min - lane_gap
         pn['x'] = 0.0
         pn['y'] = round(cy, 2)
-        pn['size'] = _log_size(pn['total_volume'], 14.0, 26.0, 3e9)
+        pn['size'] = _log_size(pn['total_volume'], 30.8, 57.2, 3e9)
         party_lanes[pn['party_name'] or '無所属'] = (cy, y_min, y_max)
 
     # Place politicians within their party's vertical lane (Center column)
@@ -318,9 +318,9 @@ def apply_five_band_layout(
         for idx, pn in enumerate(plist):
             ang = idx * 2.399963229728653  # golden angle
             frac = math.sqrt((idx + 1) / max(1, len(plist)))
-            pn['x'] = round(max(-1440.0, min(1440.0, math.cos(ang) * 1350.0 * frac)), 2)
+            pn['x'] = round(max(-3168.0, min(3168.0, math.cos(ang) * 2970.0 * frac)), 2)
             pn['y'] = round(max(y_min + 12.0, min(y_max - 12.0, cy + math.sin(ang) * half_h * frac)), 2)
-            pn['size'] = _log_size(pn['total_volume'], 6.5, 13.5, 5e8)
+            pn['size'] = _log_size(pn['total_volume'], 14.3, 29.7, 5e8)
 
     # Place organizations within their linked politician/party lane (Center column)
     orgs_by_anchor: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -341,9 +341,9 @@ def apply_five_band_layout(
             _, y_min, y_max = party_lanes.get(pname, (ay, ay - 90.0, ay + 90.0))
             r = 42.0 + 24.0 * math.sqrt(idx + 1)
             ang = _stable_angle(on['node_id']) + idx * 2.399963229728653
-            on['x'] = round(max(-2040.0, min(2040.0, ax + math.cos(ang) * r * 3.0)), 2)
+            on['x'] = round(max(-4488.0, min(4488.0, ax + math.cos(ang) * r * 6.6)), 2)
             on['y'] = round(max(y_min + 10.0, min(y_max - 10.0, ay + math.sin(ang) * min(r, (y_max - y_min) * 0.46))), 2)
-            on['size'] = _log_size(on['total_volume'], 5.0, 16.0, 5e8)
+            on['size'] = _log_size(on['total_volume'], 11.0, 35.2, 5e8)
 
     # Place donors (Left), dual-role (Center), and recipients (Right) at amount-weighted centroid Y
     neighbor_orgs: Dict[str, List[Tuple[float, float, int]]] = defaultdict(list)
@@ -379,38 +379,38 @@ def apply_five_band_layout(
             cy = 0.0
 
         ang = _stable_angle(nid)
-        jitter_x = math.cos(ang) * 225.0
+        jitter_x = math.cos(ang) * 495.0
         jitter_y = math.sin(ang) * 45.0
         vol_ratio = min(1.0, math.log10(max(10_000, n['total_volume'])) / 9.0)  # 0..1
 
         if n['node_type'] == 'other_income':
-            n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
-            n['x'] = round(-2760.0 + math.cos(ang) * 90.0, 2)
+            n['size'] = _log_size(n['total_volume'], 6.2, 15.4, 3e8)
+            n['x'] = round(-6072.0 + math.cos(ang) * 198.0, 2)
             n['y'] = round(cy + math.sin(ang) * 18.0, 2)
             left_multi_nodes.append(n)
         elif n['node_type'] == 'other_expense':
-            n['size'] = _log_size(n['total_volume'], 2.8, 7.0, 3e8)
-            n['x'] = round(2760.0 + math.cos(ang) * 90.0, 2)
+            n['size'] = _log_size(n['total_volume'], 6.2, 15.4, 3e8)
+            n['x'] = round(6072.0 + math.cos(ang) * 198.0, 2)
             n['y'] = round(cy + math.sin(ang) * 18.0, 2)
             right_nodes.append(n)
         else:
             if n['node_type'] == 'corp':
-                n['size'] = _log_size(n['total_volume'], 3.2, 9.5, 2e8)
+                n['size'] = _log_size(n['total_volume'], 7.0, 20.9, 2e8)
             else:
-                n['size'] = _log_size(n['total_volume'], 2.0, 5.5, 1e7)
+                n['size'] = _log_size(n['total_volume'], 4.4, 12.1, 1e7)
 
             is_political_org = (n.get('org_category') or '') == '政治団体'
             is_pure_funder = (not is_political_org) and n['total_out'] > 0 and n['total_in'] == 0
             is_pure_recipient = (not is_political_org) and n['total_in'] > 0 and n['total_out'] == 0
             if is_pure_funder:
                 if income_edge_count.get(nid, 0) == 1:
-                    base_x = -5160.0 + vol_ratio * 1560.0
-                    n['x'] = round(max(-5280.0, min(-3480.0, base_x + jitter_x)), 2)
+                    base_x = -11352.0 + vol_ratio * 3432.0
+                    n['x'] = round(max(-11616.0, min(-7656.0, base_x + jitter_x)), 2)
                     n['y'] = round(cy + jitter_y, 2)
                     left_single_nodes.append(n)
                 else:
-                    base_x = -3120.0 + vol_ratio * 480.0
-                    n['x'] = round(max(-3180.0, min(-2580.0, base_x + jitter_x * 0.45)), 2)
+                    base_x = -6864.0 + vol_ratio * 1056.0
+                    n['x'] = round(max(-6996.0, min(-5676.0, base_x + jitter_x * 0.45)), 2)
                     n['y'] = round(cy + jitter_y, 2)
                     left_multi_nodes.append(n)
             elif is_pure_recipient:
@@ -419,15 +419,15 @@ def apply_five_band_layout(
                 inc_ratio = (min(9.0, max(3.0, inc_log)) - 3.0) / 6.0
                 deg = max(1, expense_edge_count.get(nid, 1))
                 deg_ratio = min(1.0, math.log10(deg) / 2.0)
-                base_x = 9420.0 - inc_ratio * 6200.0 - deg_ratio * 620.0
-                n['x'] = round(max(2580.0, min(9520.0, base_x + math.cos(ang) * 20.0)), 2)
+                base_x = 20724.0 - inc_ratio * 13640.0 - deg_ratio * 1364.0
+                n['x'] = round(max(5676.0, min(20944.0, base_x + math.cos(ang) * 20.0)), 2)
                 n['y'] = round(cy + jitter_y, 2)
                 right_nodes.append(n)
             else:
                 # Political orgs (even single-sided) and dual-role nodes stay in Center column
                 side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
-                base_cx = 1770.0 if is_political_org else 2040.0
-                n['x'] = round(side * (base_cx + abs(math.cos(ang)) * 255.0), 2)
+                base_cx = 3894.0 if is_political_org else 4488.0
+                n['x'] = round(side * (base_cx + abs(math.cos(ang)) * 561.0), 2)
                 n['y'] = round(cy + jitter_y * 0.6, 2)
                 center_nodes.append(n)
 
@@ -437,12 +437,12 @@ def apply_five_band_layout(
         max_x: float,
         y_bounds_fn: Optional[Callable[[Dict[str, Any]], Optional[Tuple[float, float]]]] = None,
     ) -> None:
-        """Tier1-2は空間ハッシュ非重なり配置(34x34セル・O(1))、Tier3は軽量セル密度分散(16回探索・O(1))で高速配置する。"""
+        """Tier1-2は空間ハッシュ非重なり配置(76x76セル・O(1))、Tier3は軽量セル密度分散(16回探索・O(1))で高速配置する。"""
         if not col_nodes:
             return
-        cell_size = 34.0  # >= max non-party min_d (16 + 16 + 1.5 = 33.5) so 3x3 check is exact
-        pad = 1.5
-        t3_cell = 16.0
+        cell_size = 76.0  # >= max non-party min_d (36 + 36 + 3.5 = 75.5) so 3x3 check is exact
+        pad = 3.5
+        t3_cell = 36.0
         floor = math.floor
         cos = math.cos
         sin = math.sin
@@ -453,6 +453,7 @@ def apply_five_band_layout(
         t3_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) not in (1, 2)]
         t12_nodes.sort(
             key=lambda nd: (
+                0 if nd.get('node_type') == 'party' else 1,
                 -int(nd.get('total_volume') or 0),
                 -(income_edge_count.get(nd['node_id'], 0) + expense_edge_count.get(nd['node_id'], 0)),
                 str(nd['node_id']),
@@ -499,7 +500,7 @@ def apply_five_band_layout(
             if y_lo is not None and y_hi is not None:
                 y0 = max(y_lo, min(y_hi, y0))
 
-            step = max(r * 1.8, 12.0)
+            step = max(r * 1.8, 26.0)
             max_probes = 1400
             strict_y_limit = 350
 
@@ -511,7 +512,7 @@ def apply_five_band_layout(
                 if k == 0:
                     cx, cy = x0, y0
                 else:
-                    rad = step * sqrt(k) if k <= 500 else step * sqrt(500) + (k - 500) * 1.8
+                    rad = step * sqrt(k) if k <= 500 else step * sqrt(500) + (k - 500) * 4.0
                     ang = base_ang + k * golden
                     cx = max(x_lo, min(x_hi, x0 + cos(ang) * rad))
                     cy = y0 + sin(ang) * rad
@@ -559,7 +560,7 @@ def apply_five_band_layout(
                     if ov == 0:
                         break
 
-            if r > 16.0:
+            if r > 36.0:
                 large_nodes.append((best_x, best_y, r))
             else:
                 grid[(int(floor(best_x / cell_size)), int(floor(best_y / cell_size)))].append((best_x, best_y, r))
@@ -595,7 +596,7 @@ def apply_five_band_layout(
                 if k == 0:
                     cx, cy = x0, y0
                 else:
-                    rad = 18.0 * sqrt(k)
+                    rad = 40.0 * sqrt(k)
                     ang = base_ang + k * golden
                     cx = max(x_lo, min(x_hi, x0 + cos(ang) * rad))
                     cy = y0 + sin(ang) * rad
