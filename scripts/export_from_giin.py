@@ -23,6 +23,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 import keys as fm_keys
+import d1_ledger
 
 BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
@@ -1512,6 +1513,107 @@ def write_sql_batches(
     return files
 
 
+def write_diff_sql_batches(
+    diff_plan: Dict[str, Any],
+    out_dir: str,
+    batch_size: int = 500,
+) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
+    """差分計画 (UPSERT/DELETE) から SQL バッチとバッチごとのハッシュ台帳デルタを出力する。"""
+    os.makedirs(out_dir, exist_ok=True)
+    for fn in os.listdir(out_dir):
+        if fn.endswith('.sql') or fn == 'batch_deltas.json':
+            os.remove(os.path.join(out_dir, fn))
+
+    files: List[str] = []
+    batch_deltas: Dict[str, Dict[str, Any]] = {}
+    idx = 0
+
+    def _emit_ops(ops: List[Tuple[str, Dict[str, Any]]]) -> None:
+        nonlocal idx
+        for i in range(0, len(ops), batch_size):
+            chunk = ops[i:i + batch_size]
+            idx += 1
+            fn = f'seed_{idx:05d}.sql'
+            path = os.path.join(out_dir, fn)
+            stmts: List[str] = []
+            delta: Dict[str, Any] = {
+                'delete_edges': [],
+                'delete_nodes': [],
+                'upsert_nodes': [],
+                'upsert_edges': [],
+                'delete_years': [],
+                'upsert_metas': [],
+            }
+            for sql, info in chunk:
+                stmts.append(sql)
+                for k, v in info.items():
+                    delta[k].append(v)
+            tmp_path = f'{path}.tmp'
+            with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+                f.write('\n'.join(stmts) + '\n')
+            os.replace(tmp_path, path)
+            files.append(path)
+            batch_deltas[fn] = delta
+
+    ordered_ops: List[Tuple[str, Dict[str, Any]]] = []
+
+    # 1. Delete eliminated / orphaned edges before node deletion
+    for fy, eid in diff_plan.get('delete_edge_keys', []):
+        ordered_ops.append((
+            f"DELETE FROM graph_edges WHERE fiscal_year = {_sql_str(fy)} AND edge_id = {_sql_str(eid)};",
+            {'delete_edges': [fy, eid]},
+        ))
+
+    # 2. Delete eliminated / merged-away nodes
+    for fy, nid in diff_plan.get('delete_node_keys', []):
+        ordered_ops.append((
+            f"DELETE FROM graph_nodes WHERE fiscal_year = {_sql_str(fy)} AND node_id = {_sql_str(nid)};",
+            {'delete_nodes': [fy, nid]},
+        ))
+
+    # 3. Upsert new / changed nodes before incident edges
+    for n, h in diff_plan.get('upsert_nodes', []):
+        sql = (
+            "INSERT OR REPLACE INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
+            "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid) VALUES ("
+            f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
+            f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
+            f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
+            f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
+            f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])}, {int(n.get('report_uid') or 0)});"
+        )
+        ordered_ops.append((sql, {'upsert_nodes': [str(n['fiscal_year']), str(n['node_id']), h]}))
+
+    # 4. Upsert new / changed edges
+    for e, h in diff_plan.get('upsert_edges', []):
+        sql = (
+            "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid) VALUES ("
+            f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
+            f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
+            f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])}, {int(e.get('report_uid') or 0)});"
+        )
+        ordered_ops.append((sql, {'upsert_edges': [str(e['fiscal_year']), str(e['edge_id']), h]}))
+
+    # 5. Delete / upsert meta_years
+    for fy in diff_plan.get('delete_years', []):
+        ordered_ops.append((
+            f"DELETE FROM meta_years WHERE fiscal_year = {_sql_str(fy)};",
+            {'delete_years': fy},
+        ))
+    for m, h in diff_plan.get('upsert_metas', []):
+        sql = (
+            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
+            f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
+        )
+        ordered_ops.append((sql, {'upsert_metas': [str(m['fiscal_year']), h]}))
+
+    _emit_ops(ordered_ops)
+
+    deltas_path = os.path.join(out_dir, 'batch_deltas.json')
+    _atomic_write_json(deltas_path, batch_deltas)
+    return files, batch_deltas
+
+
 STATIC_NODE_COLS = [
     'fiscal_year',
     'node_id',
@@ -1809,6 +1911,8 @@ def main():
     parser.add_argument('--out-dir', default=None, help='SQLバッチ出力先ディレクトリ')
     parser.add_argument('--static-dir', default=None, help='静的JSONスナップショット出力先ディレクトリ（未指定時は public/data）')
     parser.add_argument('--static-only', action='store_true', help='SQLバッチを生成せず静的JSONスナップショットのみ出力する')
+    parser.add_argument('--diff', action='store_true', help='d1_ledger.sqlite と比較して差分 SQL バッチのみ出力する')
+    parser.add_argument('--ledger', default=None, help='D1 ハッシュ台帳 SQLite パス (既定: migrations/d1_ledger.sqlite)')
     parser.add_argument('--years', default='R7', help='対象年度カンマ区切り')
     args = parser.parse_args()
 
@@ -1823,11 +1927,14 @@ def main():
 
     palette_colors = load_giin_party_colors(palette_path)
     anonymize_individuals = args.target == 'public'
-    out_dir = args.out_dir or os.path.join(BASE_DIR, 'migrations', f'seed_batches_{args.target}')
+    default_batch_sub = f'seed_batches_{args.target}_diff' if args.diff else f'seed_batches_{args.target}'
+    out_dir = args.out_dir or os.path.join(BASE_DIR, 'migrations', default_batch_sub)
     static_dir = args.static_dir or os.path.join(BASE_DIR, 'public', 'data')
+    ledger_path = args.ledger or d1_ledger.default_ledger_path(args.target)
 
     conn = sqlite3.connect(db_path)
     metas, all_nodes, all_edges = [], [], []
+    redirects: Dict[str, str] = {}
     try:
         for fy in [y.strip() for y in args.years.split(',') if y.strip()]:
             meta, nodes, edges = build_graph_for_year(
@@ -1840,29 +1947,67 @@ def main():
             all_nodes.extend(nodes)
             all_edges.extend(edges)
             print(f'[{fy}][{args.target}] orgs={meta["org_count"]}, nodes={meta["node_count"]}, edges={meta["edge_count"]}, inc={meta["total_income"]:,}, exp={meta["total_expense"]:,}')
+        if args.diff:
+            redirects, _ = _load_entity_resolution_maps(conn)
     finally:
         conn.close()
 
     sql_count = 0
     if not args.static_only:
-        files = write_sql_batches(metas, all_nodes, all_edges, out_dir)
-        sql_count = len(files)
-        manifest_path = os.path.join(out_dir, 'manifest.json')
-        with open(manifest_path, 'w', encoding='utf-8') as f:
-            json.dump(
-                {
-                    'target': args.target,
-                    'anonymize_individuals': anonymize_individuals,
-                    'years': [m['fiscal_year'] for m in metas],
-                    'total_nodes': len(all_nodes),
-                    'total_edges': len(all_edges),
-                    'batch_count': sql_count,
-                    'batch_size': 500,
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
+        manifest_payload: Dict[str, Any]
+        if args.diff:
+            diff_plan = d1_ledger.compute_diff(
+                ledger_path,
+                metas,
+                all_nodes,
+                all_edges,
+                redirects=redirects,
             )
+            files, _deltas = write_diff_sql_batches(diff_plan, out_dir)
+            sql_count = len(files)
+            summary = diff_plan['summary']
+            print(
+                f'[DIFF] upsert_nodes={summary["upsert_nodes"]:,}, delete_nodes={summary["delete_nodes"]:,} '
+                f'(redirects={summary["redirect_deleted_nodes"]:,}), upsert_edges={summary["upsert_edges"]:,}, '
+                f'delete_edges={summary["delete_edges"]:,}, upsert_metas={summary["upsert_metas"]:,}, batches={sql_count}'
+            )
+            manifest_payload = {
+                'mode': 'diff',
+                'target': args.target,
+                'anonymize_individuals': anonymize_individuals,
+                'years': [m['fiscal_year'] for m in metas],
+                'total_nodes': len(all_nodes),
+                'total_edges': len(all_edges),
+                'batch_count': sql_count,
+                'batch_size': 500,
+                'diff_summary': summary,
+            }
+        else:
+            files = write_sql_batches(metas, all_nodes, all_edges, out_dir)
+            sql_count = len(files)
+            ledger_target_path = os.path.join(out_dir, 'ledger_target.sqlite')
+            d1_ledger.write_full_ledger_snapshot(
+                ledger_target_path,
+                metas,
+                all_nodes,
+                all_edges,
+                target=args.target,
+            )
+            manifest_payload = {
+                'mode': 'full',
+                'target': args.target,
+                'anonymize_individuals': anonymize_individuals,
+                'years': [m['fiscal_year'] for m in metas],
+                'total_nodes': len(all_nodes),
+                'total_edges': len(all_edges),
+                'batch_count': sql_count,
+                'batch_size': 500,
+            }
+        manifest_path = os.path.join(out_dir, 'manifest.json')
+        tmp_manifest = f'{manifest_path}.tmp'
+        with open(tmp_manifest, 'w', encoding='utf-8') as f:
+            json.dump(manifest_payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_manifest, manifest_path)
 
     static_files = write_static_snapshots(
         metas,

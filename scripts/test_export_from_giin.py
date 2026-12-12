@@ -12,6 +12,7 @@ from unittest import mock
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+import d1_ledger
 import export_from_giin
 import keys as fm_keys
 
@@ -941,6 +942,156 @@ class SeedD1SplitQuotaTest(unittest.TestCase):
             )
             self.assertEqual(st2['last_completed_index'], 4)
             self.assertEqual([x[1] for x in executed], ['seed_00003.sql', 'seed_00004.sql'])
+
+
+class D1DiffLedgerTest(unittest.TestCase):
+    def test_zero_diff_emits_zero_batches_and_succeeds(self):
+        import seed_d1
+
+        conn = _create_mock_giin_db()
+        try:
+            meta, nodes, edges = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            with tempfile.TemporaryDirectory() as tmpd:
+                ledger_path = os.path.join(tmpd, 'd1_ledger.sqlite')
+                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta], nodes, edges, target='public')
+
+                diff_plan = d1_ledger.compute_diff(ledger_path, [meta], nodes, edges)
+                self.assertEqual(diff_plan['summary']['upsert_nodes'], 0)
+                self.assertEqual(diff_plan['summary']['delete_nodes'], 0)
+                self.assertEqual(diff_plan['summary']['upsert_edges'], 0)
+                self.assertEqual(diff_plan['summary']['delete_edges'], 0)
+                self.assertEqual(diff_plan['summary']['upsert_metas'], 0)
+
+                diff_dir = os.path.join(tmpd, 'diff_batches')
+                files, _deltas = export_from_giin.write_diff_sql_batches(diff_plan, diff_dir)
+                self.assertEqual(files, [])
+                with open(os.path.join(diff_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
+                    json.dump(
+                        {
+                            'mode': 'diff',
+                            'target': 'public',
+                            'anonymize_individuals': True,
+                            'years': ['R7'],
+                            'batch_count': 0,
+                        },
+                        f,
+                    )
+
+                called = []
+                seed_d1.seed_batches(
+                    db_name='fundmesh-db',
+                    batches_dir=diff_dir,
+                    remote=True,
+                    state_file=os.path.join(diff_dir, '.remote_seed_state.json'),
+                    diff_mode=True,
+                    ledger_path=ledger_path,
+                    sql_runner=lambda *a: (called.append(a), (True, 0, ''))[1],
+                )
+                self.assertEqual(called, [])
+        finally:
+            conn.close()
+
+    def test_single_row_edit_emits_minimal_diff_and_updates_ledger(self):
+        import seed_d1
+
+        conn = _create_mock_giin_db()
+        try:
+            meta1, nodes1, edges1 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            with tempfile.TemporaryDirectory() as tmpd:
+                ledger_path = os.path.join(tmpd, 'd1_ledger.sqlite')
+                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta1], nodes1, edges1, target='public')
+
+                # Modify 1 donor line amount by +1,000,000 yen (still same topology)
+                conn.execute("UPDATE income_lines SET amount = amount + 1000000 WHERE line_uid = '101-07-5'")
+                conn.execute('UPDATE reports SET income_current_year = income_current_year + 1000000 WHERE report_uid = 101')
+                conn.commit()
+                meta2, nodes2, edges2 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+
+                diff_plan = d1_ledger.compute_diff(ledger_path, [meta2], nodes2, edges2)
+                summ = diff_plan['summary']
+                self.assertEqual(summ['delete_nodes'], 0)
+                self.assertEqual(summ['delete_edges'], 0)
+                self.assertGreater(summ['upsert_nodes'], 0)
+                self.assertLess(summ['upsert_nodes'], len(nodes2))
+                self.assertGreater(summ['upsert_edges'], 0)
+                self.assertLess(summ['upsert_edges'], len(edges2))
+                self.assertEqual(summ['upsert_metas'], 1)
+
+                diff_dir = os.path.join(tmpd, 'diff_batches')
+                files, _deltas = export_from_giin.write_diff_sql_batches(diff_plan, diff_dir, batch_size=500)
+                self.assertEqual(len(files), 1)
+                with open(os.path.join(diff_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
+                    json.dump(
+                        {
+                            'mode': 'diff',
+                            'target': 'public',
+                            'anonymize_individuals': True,
+                            'years': ['R7'],
+                            'batch_count': len(files),
+                        },
+                        f,
+                    )
+
+                executed = []
+
+                def fake_runner(db_name, sql_path, remote):
+                    executed.append(os.path.basename(sql_path))
+                    return True, 50, ''
+
+                seed_d1.seed_batches(
+                    db_name='fundmesh-db',
+                    batches_dir=diff_dir,
+                    remote=True,
+                    state_file=os.path.join(diff_dir, '.remote_seed_state.json'),
+                    diff_mode=True,
+                    ledger_path=ledger_path,
+                    sql_runner=fake_runner,
+                )
+                self.assertEqual(executed, ['seed_00001.sql'])
+
+                # Re-running compute_diff after ledger update must now produce 0 ops
+                diff_after = d1_ledger.compute_diff(ledger_path, [meta2], nodes2, edges2)
+                self.assertEqual(diff_after['summary']['upsert_nodes'], 0)
+                self.assertEqual(diff_after['summary']['upsert_edges'], 0)
+                self.assertEqual(diff_after['summary']['upsert_metas'], 0)
+        finally:
+            conn.close()
+
+    def test_redirect_merge_deletes_old_node_and_reattaches_edges(self):
+        conn = _create_mock_giin_db()
+        try:
+            meta1, nodes1, edges1 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            with tempfile.TemporaryDirectory() as tmpd:
+                ledger_path = os.path.join(tmpd, 'd1_ledger.sqlite')
+                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta1], nodes1, edges1, target='public')
+
+                # Simulate merge: UID_CORP_OSAKA redirects -> UID_CORP_PRINT
+                conn.execute(
+                    "INSERT INTO unique_entity_redirects VALUES (?, ?, 'entity_merge', '2026-12-12T00:00:00Z')",
+                    (UID_CORP_OSAKA, UID_CORP_PRINT),
+                )
+                conn.commit()
+                redirects, _ = export_from_giin._load_entity_resolution_maps(conn)
+                meta2, nodes2, edges2 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+
+                diff_plan = d1_ledger.compute_diff(ledger_path, [meta2], nodes2, edges2, redirects=redirects)
+                del_node_ids = [nid for _fy, nid in diff_plan['delete_node_keys']]
+                self.assertIn(UID_CORP_OSAKA, del_node_ids)
+                self.assertGreaterEqual(diff_plan['summary']['redirect_deleted_nodes'], 1)
+                self.assertGreaterEqual(diff_plan['summary']['delete_edges'], 1)
+
+                diff_dir = os.path.join(tmpd, 'diff_batches')
+                files, _ = export_from_giin.write_diff_sql_batches(diff_plan, diff_dir)
+                self.assertEqual(len(files), 1)
+                with open(files[0], 'r', encoding='utf-8') as f:
+                    sql_txt = f.read()
+                self.assertIn(f"DELETE FROM graph_edges", sql_txt)
+                self.assertIn(f"DELETE FROM graph_nodes WHERE fiscal_year = 'R7' AND node_id = '{UID_CORP_OSAKA}';", sql_txt)
+                # Ensure deletes appear before node/edge upserts
+                self.assertLess(sql_txt.index('DELETE FROM graph_edges'), sql_txt.index('INSERT OR REPLACE INTO graph_nodes'))
+                self.assertLess(sql_txt.index('DELETE FROM graph_nodes'), sql_txt.index('INSERT OR REPLACE INTO graph_nodes'))
+        finally:
+            conn.close()
 
 
 if __name__ == '__main__':

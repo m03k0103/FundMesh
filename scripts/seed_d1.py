@@ -24,8 +24,14 @@ if sys.platform == 'win32':
         except Exception:
             pass
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import d1_ledger
+
+BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 DEFAULT_REMOTE_MAX_WRITES = 95_000  # D1 Free プラン日次上限 100,000 rows_written に対する安全予算
+DEFAULT_MULT_NODES = 3.0
 
 _BATCH_NUM_RE = re.compile(r'(\d+)')
 _QUOTA_ERR_RE = re.compile(
@@ -71,18 +77,18 @@ def atomic_write_json(path: str, payload: Any) -> None:
 
 
 def count_sql_statements(sql_path: str) -> Dict[str, int]:
-    """SQL バッチ内のテーブル別 INSERT 行数を集計する。"""
+    """SQL バッチ内のテーブル別 INSERT / DELETE 行数を集計する。"""
     counts = {'meta': 0, 'nodes': 0, 'edges': 0, 'other': 0}
     with open(sql_path, 'r', encoding='utf-8') as f:
         for line in f:
             s = line.lstrip()
             if not s or s.startswith('--'):
                 continue
-            if 'INTO graph_nodes' in s:
+            if 'INTO graph_nodes' in s or 'FROM graph_nodes' in s:
                 counts['nodes'] += 1
-            elif 'INTO graph_edges' in s:
+            elif 'INTO graph_edges' in s or 'FROM graph_edges' in s:
                 counts['edges'] += 1
-            elif 'INTO meta_years' in s:
+            elif 'INTO meta_years' in s or 'FROM meta_years' in s:
                 counts['meta'] += 1
             else:
                 counts['other'] += 1
@@ -169,7 +175,7 @@ def _default_state(db_name: str, manifest_hash: str, total_batches: int) -> Dict
         'last_completed_index': 0,
         'total_rows_inserted': 0,
         'total_d1_rows_written': 0,
-        'mult_nodes': 2.0,
+        'mult_nodes': DEFAULT_MULT_NODES,
         'mult_edges': 4.0,
         'runs': [],
     }
@@ -208,21 +214,42 @@ def seed_batches(
     reset: bool = False,
     force_today: bool = False,
     init_sql_path: Optional[str] = None,
+    diff_mode: bool = False,
+    ledger_path: Optional[str] = None,
     sql_runner: Optional[Callable[[str, str, bool], Tuple[bool, int, str]]] = None,
     utc_date_provider: Optional[Callable[[], str]] = None,
 ) -> Dict[str, Any]:
     mode = 'REMOTE' if remote else 'LOCAL'
+    if diff_mode:
+        mode = f'{mode}][DIFF'
+        skip_init = True
     runner = sql_runner or run_wrangler_sql
     today_utc = utc_date_provider() if utc_date_provider else datetime.now(timezone.utc).strftime('%Y-%m-%d')
     eff_max_writes = DEFAULT_REMOTE_MAX_WRITES if (max_writes is None and remote) else (0 if max_writes is None else max(0, int(max_writes)))
 
     manifest_path = os.path.join(batches_dir, 'manifest.json')
+    with open(manifest_path, 'r', encoding='utf-8') as f:
+        manifest_obj = json.load(f)
     manifest_hash = _compute_manifest_hash(manifest_path)
     batch_files = sorted(glob.glob(os.path.join(batches_dir, 'seed_*.sql')), key=_batch_sort_key)
     total = len(batch_files)
     if total == 0:
+        if diff_mode and int(manifest_obj.get('batch_count', 0)) == 0:
+            print(f'[{mode}] 差分 0 件のため投入不要です。')
+            return _default_state(db_name, manifest_hash, 0)
         print(f'[ERROR] No seed_*.sql files found in {batches_dir}', file=sys.stderr)
         sys.exit(1)
+
+    eff_ledger_path = ledger_path or d1_ledger.default_ledger_path('public' if remote else 'local')
+    batch_deltas: Dict[str, Dict[str, Any]] = {}
+    if diff_mode:
+        if not os.path.exists(eff_ledger_path):
+            print(f'[ERROR] Refusing --diff seed: ledger not found at {eff_ledger_path}', file=sys.stderr)
+            sys.exit(1)
+        deltas_path = os.path.join(batches_dir, 'batch_deltas.json')
+        if os.path.exists(deltas_path):
+            with open(deltas_path, 'r', encoding='utf-8') as f:
+                batch_deltas = json.load(f)
 
     eff_state_file = state_file
     if eff_state_file is None and remote:
@@ -231,13 +258,17 @@ def seed_batches(
     if eff_state_file and os.path.exists(eff_state_file) and not reset:
         with open(eff_state_file, 'r', encoding='utf-8') as f:
             state = json.load(f)
-        if state.get('manifest_hash') != manifest_hash and int(state.get('last_completed_index', 0)) > 0:
-            print(
-                '[ERROR] manifest.json has changed since partial seed started. '
-                'Pass --reset to recreate remote tables cleanly.',
-                file=sys.stderr,
-            )
-            sys.exit(1)
+        if state.get('manifest_hash') != manifest_hash:
+            if diff_mode:
+                # 新しい diff バッチ生成時は状態ファイルを新 manifest で安全にリセット
+                state = _default_state(db_name, manifest_hash, total)
+            elif int(state.get('last_completed_index', 0)) > 0:
+                print(
+                    '[ERROR] manifest.json has changed since partial seed started. '
+                    'Pass --reset to recreate remote tables cleanly.',
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         state['total_batches'] = total
     else:
         state = _default_state(db_name, manifest_hash, total)
@@ -314,7 +345,7 @@ def seed_batches(
         session_writes += init_writes
         _record_progress(init_writes, 0, None)
 
-    mult_nodes = float(state.get('mult_nodes', 2.0))
+    mult_nodes = float(state.get('mult_nodes', DEFAULT_MULT_NODES))
     mult_edges = float(state.get('mult_edges', 4.0))
 
     print(
@@ -362,6 +393,10 @@ def seed_batches(
         session_batches += 1
         session_rows_inserted += row_cnt
         session_writes += eff_writes
+        if diff_mode and eff_ledger_path and batch_deltas:
+            bf_name = os.path.basename(bf)
+            if bf_name in batch_deltas:
+                d1_ledger.apply_batch_delta(eff_ledger_path, batch_deltas[bf_name])
         _record_progress(eff_writes, row_cnt, idx)
 
         if session_batches % 10 == 0 or idx == total:
@@ -374,6 +409,11 @@ def seed_batches(
     done_idx = int(state.get('last_completed_index', 0))
     remaining = max(0, total - done_idx)
     if remaining == 0:
+        if not diff_mode and eff_ledger_path:
+            ledger_target_src = os.path.join(batches_dir, 'ledger_target.sqlite')
+            if os.path.exists(ledger_target_src):
+                d1_ledger.install_ledger_snapshot(ledger_target_src, eff_ledger_path)
+                print(f'[{mode}] ハッシュ台帳を最新化しました: {eff_ledger_path}')
         print(
             f'[{mode}] 完了! 全 {total}/{total} バッチ投入済み '
             f'(累計挿入={int(state["total_rows_inserted"]):,}行, 累計D1書込={int(state["total_d1_rows_written"]):,})'
@@ -400,9 +440,11 @@ def main():
     parser.add_argument('--reset', action='store_true', help='再開状態を初期化し、0001_init.sql から再投入する')
     parser.add_argument('--status', action='store_true', help='現在の分割投入進捗を表示して終了する')
     parser.add_argument('--force-today', action='store_true', help='同日(UTC)の累計消費チェックを無視して追記実行する')
+    parser.add_argument('--diff', action='store_true', help='差分 SQL バッチを投入し、成功バッチごとに d1_ledger.sqlite を更新する')
+    parser.add_argument('--ledger', default=None, help='D1 ハッシュ台帳 SQLite パス')
     args = parser.parse_args()
 
-    default_sub = 'seed_batches_public' if args.remote else 'seed_batches_local'
+    default_sub = ('seed_batches_public' if args.remote else 'seed_batches_local') + ('_diff' if args.diff else '')
     batches_dir = args.batches_dir or os.path.join(BASE_DIR, 'migrations', default_sub)
 
     if args.remote:
@@ -416,10 +458,15 @@ def main():
     if not os.path.exists(manifest_path):
         print(f'[ERROR] Required manifest.json not found in {batches_dir}', file=sys.stderr)
         sys.exit(1)
+    with open(manifest_path, 'r', encoding='utf-8') as f:
+        manifest_obj = json.load(f)
 
     batch_files = sorted(glob.glob(os.path.join(batches_dir, 'seed_*.sql')), key=_batch_sort_key)
     total = len(batch_files)
     if total == 0:
+        if args.diff and int(manifest_obj.get('batch_count', 0)) == 0:
+            print('[DIFF] 差分 0 件のため投入不要です。')
+            return
         print(f'[ERROR] No seed_*.sql files found in {batches_dir}', file=sys.stderr)
         sys.exit(1)
 
@@ -440,6 +487,8 @@ def main():
         state_file=args.state_file,
         reset=args.reset,
         force_today=args.force_today,
+        diff_mode=args.diff,
+        ledger_path=args.ledger,
     )
 
 

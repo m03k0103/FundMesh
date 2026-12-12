@@ -19,10 +19,12 @@
     "d1:seed:local": "python -u scripts/seed_d1.py",
     "d1:seed:remote": "python -u scripts/seed_d1.py --remote",
     "d1:seed:remote:reset": "python -u scripts/seed_d1.py --remote --reset",
+    "d1:seed:remote:diff": "python -u scripts/seed_d1.py --remote --diff",
     "d1:seed:status": "python -u scripts/seed_d1.py --remote --status",
     "sync:giin": "python -u scripts/export_from_giin.py --target public",
     "sync:giin:local": "python -u scripts/export_from_giin.py --target local",
-    "sync:giin:public": "python -u scripts/export_from_giin.py --target public"
+    "sync:giin:public": "python -u scripts/export_from_giin.py --target public",
+    "sync:giin:public:diff": "python -u scripts/export_from_giin.py --target public --diff"
   },
   "dependencies": {
     "graphology": "^0.26.0",
