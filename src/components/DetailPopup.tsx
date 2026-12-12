@@ -2,6 +2,7 @@ import React from 'react';
 import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink } from 'lucide-react';
 import type { GraphEdgeRow, GraphNodeRow } from '../types/graph';
 import { formatPrefectureDisplay, formatYen, getEdgeTypeLabel, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
+import { partitionDetailEdges } from '../lib/api';
 
 function isSafeHttpUrl(url: string | undefined): url is string {
   return Boolean(url && /^https?:\/\//i.test(url));
@@ -112,13 +113,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
 
   if (!selectedNode) return null;
 
-  const incoming = neighborEdges
-    .filter((e) => e.target_id === selectedNode.node_id && e.edge_type !== 'affiliation')
-    .sort((a, b) => b.amount - a.amount);
-  const outgoing = neighborEdges
-    .filter((e) => e.source_id === selectedNode.node_id && e.edge_type !== 'affiliation')
-    .sort((a, b) => b.amount - a.amount);
-  const affiliations = neighborEdges.filter((e) => e.edge_type === 'affiliation');
+  const { incoming, outgoing, affiliations } = partitionDetailEdges(selectedNode, neighborEdges);
 
   return (
     <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
