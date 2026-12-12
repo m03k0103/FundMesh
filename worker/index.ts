@@ -63,7 +63,7 @@ export default {
         let nodeSql =
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
           'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-          'diet_member_id, house, source_pdf_name, source_pdf_url ' +
+          'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
           "FROM graph_nodes WHERE fiscal_year = ? AND lod_tier = ? AND node_type NOT IN ('other_income', 'other_expense')";
         const nodeArgs: unknown[] = [fy, lod];
         if (party && party !== 'all') {
@@ -79,8 +79,8 @@ export default {
         const nodes = hasMoreNodes ? rawNodes.slice(0, limit) : rawNodes;
 
         const edgesRes = await env.DB.prepare(
-          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url ' +
-            "FROM graph_edges WHERE fiscal_year = ? AND lod_tier = ? AND source_id NOT LIKE 'other_inc:%' AND target_id NOT LIKE 'other_exp:%' " +
+          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid ' +
+            "FROM graph_edges WHERE fiscal_year = ? AND lod_tier = ? AND source_id NOT LIKE '%#other_in' AND target_id NOT LIKE '%#other_out' " +
             'ORDER BY amount DESC LIMIT ? OFFSET ?'
         )
           .bind(fy, lod, limit + 1, offset)
@@ -112,7 +112,7 @@ export default {
         const res = await env.DB.prepare(
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
             'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-            'diet_member_id, house, source_pdf_name, source_pdf_url ' +
+            'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
             "FROM graph_nodes WHERE fiscal_year = ? AND node_type NOT IN ('other_income', 'other_expense') " +
             'AND (label LIKE ? OR party_name LIKE ? OR prefecture LIKE ?) ' +
             'ORDER BY total_volume DESC LIMIT ?'
@@ -131,7 +131,7 @@ export default {
         const nodeRow = await env.DB.prepare(
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
             'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-            'diet_member_id, house, source_pdf_name, source_pdf_url ' +
+            'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
             'FROM graph_nodes WHERE fiscal_year = ? AND node_id = ?'
         )
           .bind(fy, nodeId)
@@ -144,13 +144,13 @@ export default {
         const [edgesRes, otherRes] = await Promise.all([
           env.DB.prepare(
             `SELECT * FROM (
-               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url
+               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid
                FROM graph_edges
-               WHERE fiscal_year = ? AND source_id = ? AND target_id NOT LIKE 'other_exp:%'
+               WHERE fiscal_year = ? AND source_id = ? AND target_id NOT LIKE '%#other_out'
                UNION ALL
-               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url
+               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid
                FROM graph_edges
-               WHERE fiscal_year = ? AND target_id = ? AND source_id NOT LIKE 'other_inc:%'
+               WHERE fiscal_year = ? AND target_id = ? AND source_id NOT LIKE '%#other_in'
              ) ORDER BY amount DESC LIMIT 400`
           )
             .bind(fy, nodeId, fy, nodeId)
@@ -158,11 +158,11 @@ export default {
           env.DB.prepare(
             `SELECT source_id, target_id, amount
              FROM graph_edges
-             WHERE fiscal_year = ? AND target_id = ? AND source_id LIKE 'other_inc:%'
+             WHERE fiscal_year = ? AND target_id = ? AND source_id LIKE '%#other_in'
              UNION ALL
              SELECT source_id, target_id, amount
              FROM graph_edges
-             WHERE fiscal_year = ? AND source_id = ? AND target_id LIKE 'other_exp:%'`
+             WHERE fiscal_year = ? AND source_id = ? AND target_id LIKE '%#other_out'`
           )
             .bind(fy, nodeId, fy, nodeId)
             .all(),
@@ -172,9 +172,9 @@ export default {
         let otherIncomeAmount = 0;
         let otherExpenseAmount = 0;
         for (const row of (otherRes.results || []) as Array<{ source_id: string; target_id: string; amount: number }>) {
-          if (row.source_id.startsWith('other_inc:')) {
+          if (row.source_id.endsWith('#other_in')) {
             otherIncomeAmount += Number(row.amount) || 0;
-          } else if (row.target_id.startsWith('other_exp:')) {
+          } else if (row.target_id.endsWith('#other_out')) {
             otherExpenseAmount += Number(row.amount) || 0;
           }
         }
@@ -196,7 +196,7 @@ export default {
             env.DB.prepare(
               `SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size,
                       total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation,
-                      diet_member_id, house, source_pdf_name, source_pdf_url
+                      diet_member_id, house, source_pdf_name, source_pdf_url, report_uid
                FROM graph_nodes WHERE fiscal_year = ? AND node_id IN (${placeholders})`
             )
               .bind(fy, ...chunk)
