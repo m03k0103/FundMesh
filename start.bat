@@ -9,6 +9,7 @@ FundMesh ローカルサーバー起動スクリプト
 """
 
 import argparse
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -35,15 +36,43 @@ PID_FILE = ROOT_DIR / ".server_pid"
 
 
 def is_http_alive(port: int, health_path: str = HEALTH_PATH, timeout: float = 1.0) -> bool:
-    """指定ポートのサーバーが HTTP リクエストに応答可能かを判定"""
+    """指定ポートのサーバーが正常な HTTP 応答 (2xx/3xx) を返せるかを判定 (404 等の陳腐化サーバーは不可)"""
     url = f"http://127.0.0.1:{port}{health_path}"
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 500
+            return 200 <= resp.status < 400
     except urllib.error.HTTPError as e:
-        return 200 <= e.code < 500
+        return 200 <= e.code < 400
     except Exception:
+        return False
+
+
+def _kill_pid_tree(pid: int) -> None:
+    """指定 PID のプロセスツリーを安全に終了する"""
+    if pid <= 0:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+
+
+def _is_stale_build(pid_file: Path, dist_index: Path) -> bool:
+    """現在の起動プロセスより新しい dist/index.html がビルドされているかを判定"""
+    if not pid_file.exists() or not dist_index.exists():
+        return False
+    try:
+        return dist_index.stat().st_mtime > pid_file.stat().st_mtime
+    except OSError:
         return False
 
 
@@ -92,6 +121,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="FundMesh Local Server Starter")
     parser.add_argument("-n", "--no-browser", action="store_true", help="起動後にブラウザを自動で開かない")
     parser.add_argument("-p", "--port", type=int, default=None, help="明示的に使用するポート番号")
+    parser.add_argument("-r", "--restart", action="store_true", help="既存プロセスを再起動してから開始する")
     args = parser.parse_args()
 
     print("=" * 64)
@@ -113,13 +143,31 @@ def main() -> None:
             input("Enterキーを押して終了してください...")
         sys.exit(abr_proc.returncode)
 
-    # 1. すでに稼働中かチェック (8012 または .server_port の保存ポート)
+    # 1. 記録済みプロセスの陳腐化判定 (再ビルド後の 404/旧プロセス残存時はクリーンに再起動)
+    saved_pid = read_int_file(PID_FILE)
+    saved_port = read_int_file(PORT_FILE)
+    dist_index = DIST_DIR / "index.html"
+    check_port = saved_port or PRIMARY_PORT
+    should_recycle = False
+    if args.restart:
+        should_recycle = True
+    elif saved_pid is not None:
+        if _is_stale_build(PID_FILE, dist_index) or not is_http_alive(check_port):
+            should_recycle = True
+
+    if should_recycle and saved_pid is not None:
+        print(f"[*] 古い/応答不正なサーバープロセス (PID: {saved_pid}, Port: {check_port}) を停止して再起動します...")
+        _kill_pid_tree(saved_pid)
+        wait_t0 = time.time()
+        while time.time() - wait_t0 < 5.0 and is_port_in_use(check_port):
+            time.sleep(0.2)
+
+    # 1b. すでに稼働中かチェック (8012 または .server_port の保存ポート)
     active_port = None
-    if is_http_alive(PRIMARY_PORT):
-        active_port = PRIMARY_PORT
-    else:
-        saved_port = read_int_file(PORT_FILE)
-        if saved_port and is_http_alive(saved_port):
+    if not args.restart:
+        if is_http_alive(PRIMARY_PORT):
+            active_port = PRIMARY_PORT
+        elif saved_port and is_http_alive(saved_port):
             active_port = saved_port
 
     if active_port is not None:
