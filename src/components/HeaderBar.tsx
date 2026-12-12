@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Search, Sun, Moon, Network, ExternalLink, X } from 'lucide-react';
+import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
 import { preloadSearchIndex, searchNodes } from '../lib/api';
 import { formatPrefectureDisplay, formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
@@ -73,6 +73,16 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <span>FundMesh</span>
             <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-400">
               政治資金フロー
+            </span>
+            <span
+              className="text-[11px] font-semibold px-1.5 py-0.5 rounded border"
+              style={{
+                backgroundColor: 'var(--notice-bg)',
+                borderColor: 'var(--notice-border)',
+                color: 'var(--notice-text)',
+              }}
+            >
+              データ調整中
             </span>
           </div>
           <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
@@ -286,6 +296,23 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         >
           {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
+      </div>
+
+      {/* WIP Data Disclaimer Banner */}
+      <div
+        role="status"
+        className="w-full flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[11px] leading-snug"
+        style={{
+          backgroundColor: 'var(--notice-bg)',
+          borderColor: 'var(--notice-border)',
+          color: 'var(--notice-text)',
+        }}
+      >
+        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+        <span>
+          <strong className="font-semibold">データ調整中:</strong>{' '}
+          現在データの抽出・名寄せ・集計を調整中のため、表示されている数値や関係性は正確ではありません。参考表示としてご覧いただき、一次情報は各出典PDFをご確認ください。
+        </span>
       </div>
     </header>
   );

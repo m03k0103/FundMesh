@@ -362,7 +362,7 @@ export const App: React.FC = () => {
           <span className="opacity-70">※ 左列:資金提供 / 中央:政党・議員・政治団体 / 右列:支出先</span>
         </div>
         <div className="text-[10px] opacity-75 leading-relaxed border-t pt-1" style={{ borderColor: 'var(--border-color)' }}>
-          出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 公開版では個人は「個人（都道府県・職業）」等として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
+          ※ 現在データ調整中のため表示内容は正確ではありません ｜ 出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 公開版では個人は「個人（都道府県・職業）」等として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
         </div>
       </div>
     </div>
