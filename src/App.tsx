@@ -89,7 +89,7 @@ export const App: React.FC = () => {
       const edgesToTry = addedNodes > 0 ? [...pendingEdgesRef.current, ...edges] : edges;
       const stillPending: GraphEdgeRow[] = addedNodes > 0 ? [] : pendingEdgesRef.current;
       for (const e of edgesToTry) {
-        if (e.source_id.startsWith('other_inc:') || e.target_id.startsWith('other_exp:')) continue;
+        if (e.source_id.endsWith('#other_in') || e.target_id.endsWith('#other_out')) continue;
         if (g.hasEdge(e.edge_id)) continue;
         if (g.hasNode(e.source_id) && g.hasNode(e.target_id)) {
           g.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {

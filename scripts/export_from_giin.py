@@ -19,7 +19,12 @@ import sys
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import keys as fm_keys
+
+BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
 
 # 4-band layout X ranges (left bands + center + unified right band ordered by income & edge count)
@@ -97,14 +102,13 @@ REQUIRED_GIIN_TABLES: Tuple[str, ...] = (
     'parties',
     'organizations',
     'politicians',
-    'organization_politician_links',
-    'organization_party_links',
+    'org_politician_links',
+    'org_party_links',
     'reports',
-    'donors',
-    'income_details',
-    'expense_details',
+    'income_lines',
+    'expense_lines',
     'entities',
-    'entity_id_aliases',
+    'unique_entity_redirects',
 )
 
 
@@ -190,46 +194,41 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
 def _load_entity_resolution_maps(
     conn: sqlite3.Connection,
 ) -> Tuple[Dict[str, str], Dict[str, Dict[str, str]]]:
-    """Load alias promotion links and metadata from entities / entity_id_aliases if present."""
-    alias_map: Dict[str, str] = {}
+    """Load unique_entity_redirects and metadata from SSoT public DB entities."""
+    redirect_map: Dict[str, str] = {}
     entity_meta: Dict[str, Dict[str, str]] = {}
 
-    alias_cols = _table_columns(conn, 'entity_id_aliases')
-    if {'old_entity_id', 'new_entity_id'}.issubset(alias_cols):
-        for r in conn.execute('SELECT old_entity_id, new_entity_id FROM entity_id_aliases').fetchall():
-            old_id = (r['old_entity_id'] or '').strip()
-            new_id = (r['new_entity_id'] or '').strip()
+    redir_cols = _table_columns(conn, 'unique_entity_redirects')
+    if {'old_unique_entity_id', 'new_unique_entity_id'}.issubset(redir_cols):
+        for r in conn.execute('SELECT old_unique_entity_id, new_unique_entity_id FROM unique_entity_redirects').fetchall():
+            old_id = (r['old_unique_entity_id'] or '').strip()
+            new_id = (r['new_unique_entity_id'] or '').strip()
             if old_id and new_id and old_id != new_id:
-                alias_map[old_id] = new_id
+                redirect_map[old_id] = new_id
 
     ent_cols = _table_columns(conn, 'entities')
-    if {'entity_id', 'entity_type', 'canonical_name'}.issubset(ent_cols):
+    if {'unique_entity_id', 'entity_type', 'canonical_name'}.issubset(ent_cols):
         has_pref = 'prefecture' in ent_cols
         has_occ = 'occupation' in ent_cols
-        has_merged = 'merged_into_id' in ent_cols
         sel = [
-            'entity_id',
+            'unique_entity_id',
             'entity_type',
             'canonical_name',
             'prefecture' if has_pref else "'' AS prefecture",
             'occupation' if has_occ else "'' AS occupation",
-            'merged_into_id' if has_merged else "'' AS merged_into_id",
         ]
         for r in conn.execute(f'SELECT {", ".join(sel)} FROM entities').fetchall():
-            eid = (r['entity_id'] or '').strip()
-            if not eid:
+            uid = (r['unique_entity_id'] or '').strip()
+            if not uid:
                 continue
-            merged_into = (r['merged_into_id'] or '').strip()
-            if merged_into and merged_into != eid:
-                alias_map.setdefault(eid, merged_into)
-            entity_meta[eid] = {
+            entity_meta[uid] = {
                 'entity_type': (r['entity_type'] or '').strip(),
                 'canonical_name': (r['canonical_name'] or '').strip(),
                 'prefecture': (r['prefecture'] or '').strip(),
                 'occupation': (r['occupation'] or '').strip(),
             }
 
-    return alias_map, entity_meta
+    return redirect_map, entity_meta
 
 
 def _resolve_eid(raw_eid: Optional[str], alias_map: Dict[str, str]) -> str:
@@ -255,7 +254,7 @@ def _classify_counterparty(
     etype = emeta.get('entity_type', '')
     if kind_hint == '個人' or (eid and (eid.startswith(('P', 'M')) or etype in ('individual', 'politician'))):
         return 'individual'
-    if kind_hint == '政治団体' or (eid and (eid.startswith('D') or etype == 'political_org')):
+    if kind_hint == '政治団体' or (eid and (eid.startswith('D') or etype in ('political_org', 'party'))):
         return 'political_org'
     return 'corp'
 
@@ -263,7 +262,8 @@ def _classify_counterparty(
 def apply_five_band_layout(
     nodes: Dict[str, Dict[str, Any]],
     edges: Dict[str, Dict[str, Any]],
-    org_pol_map: Dict[int, List[Dict[str, Any]]],
+    org_pol_map: Dict[str, List[Dict[str, Any]]],
+    party_uid_by_name: Dict[str, str],
 ) -> None:
     """5層X帯域・政党縦レーン配置と空間ハッシュ螺旋パッキングでノード座標とサイズを確定する。"""
     PARTY_LANE_ORDER = ['自民', '維新', '国民', '立憲', '公明', '参政', '共産', 'いのち', '保守', '社民', 'みらい']
@@ -324,12 +324,12 @@ def apply_five_band_layout(
     # Place organizations within their linked politician/party lane (Center column)
     orgs_by_anchor: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for on in org_nodes:
-        try:
-            oid = int(str(on['node_id']).split(':', 1)[1])
-        except (IndexError, ValueError):
-            oid = None
-        pols = org_pol_map.get(oid, []) if oid is not None else []
-        anchor_id = f'pol:{pols[0]["politician_id"]}' if pols else f'party:{on["party_name"]}'
+        pols = org_pol_map.get(on['node_id'], [])
+        if pols:
+            anchor_id = str(pols[0]['unique_entity_id'])
+        else:
+            pname = on['party_name'] or '無所属'
+            anchor_id = party_uid_by_name.get(pname) or party_uid_by_name.get('無所属', '')
         orgs_by_anchor[anchor_id].append(on)
     for anchor_id, olist in orgs_by_anchor.items():
         ax = nodes[anchor_id]['x'] if anchor_id in nodes else 0.0
@@ -351,13 +351,13 @@ def apply_five_band_layout(
     for e in edges.values():
         if e['edge_type'] == 'income':
             income_edge_count[e['source_id']] += 1
-            if e['target_id'].startswith('org:') and e['target_id'] in nodes:
-                tgt = nodes[e['target_id']]
+            tgt = nodes.get(e['target_id'])
+            if tgt is not None and tgt['node_type'] == 'organization':
                 neighbor_orgs[e['source_id']].append((tgt['x'], tgt['y'], e['amount']))
         elif e['edge_type'] == 'expense':
             expense_edge_count[e['target_id']] += 1
-            if e['source_id'].startswith('org:') and e['source_id'] in nodes:
-                src = nodes[e['source_id']]
+            src = nodes.get(e['source_id'])
+            if src is not None and src['node_type'] == 'organization':
                 neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
 
     left_single_nodes: List[Dict[str, Any]] = []
@@ -634,7 +634,7 @@ def build_graph_for_year(
     conn.row_factory = sqlite3.Row
     validate_giin_public_db_schema(conn)
 
-    # Load formal party names and colors from parties table (SSoT party_colors.js merged with parties.color_hex)
+    # Load formal party names, colors, and dedicated party unique_entity_id from parties table
     formal_party_map = dict(PARTY_FORMAL_NAMES)
     party_color_map = dict(palette_colors if palette_colors is not None else PARTY_COLORS)
     if not party_color_map:
@@ -642,15 +642,23 @@ def build_graph_for_year(
     cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
     has_color = 'color_hex' in cols
     full_col = 'official_name' if 'official_name' in cols else ('party_full_name' if 'party_full_name' in cols else None)
-    select_fields = ['party_name']
+    select_fields = ['unique_entity_id', 'party_name']
     if full_col:
         select_fields.append(f'{full_col} AS party_full_name')
     if has_color:
         select_fields.append('color_hex')
     select_cols = ', '.join(select_fields)
+
+    redirect_map, entity_meta = _load_entity_resolution_maps(conn)
+    party_uid_by_name: Dict[str, str] = {}
     for pr in conn.execute(f'SELECT {select_cols} FROM parties').fetchall():
+        p_uid = _resolve_eid(pr['unique_entity_id'], redirect_map)
         short = (pr['party_name'] or '').strip()
         full = (pr['party_full_name'] or '').strip() if full_col else ''
+        if short and p_uid:
+            if not fm_keys.is_valid_entity_id(p_uid):
+                raise ValueError(f"[FAIL-FAST] Invalid parties.unique_entity_id for {short!r}: {p_uid!r}")
+            party_uid_by_name[short] = p_uid
         if short and full:
             formal_party_map[short] = full
         if has_color:
@@ -667,198 +675,175 @@ def build_graph_for_year(
     def get_party_color(short_name: str) -> str:
         return party_color_map.get((short_name or '').strip(), '#64748B')
 
-    # Build canonical_org_id map to merge split-PDF organizations (e.g. '自由民主党本部（１／１１）...')
-    split_groups: Dict[Tuple[str, str], List[int]] = defaultdict(list)
-    for orow in conn.execute(
-        '''SELECT o.org_id, o.org_name, COALESCE(pf.pref_name, '') AS pref_name
-           FROM organizations o
-           LEFT JOIN prefectures pf ON pf.pref_code = o.pref_code'''
-    ).fetchall():
-        raw_name = orow['org_name'] or ''
-        if SPLIT_PDF_RE.search(raw_name):
-            norm = normalize_org_name(raw_name)
-            if norm:
-                split_groups[(norm, orow['pref_name'] or '')].append(int(orow['org_id']))
+    def get_party_uid(short_name: str) -> str:
+        s = (short_name or '').strip() or '無所属'
+        uid = party_uid_by_name.get(s) or party_uid_by_name.get('無所属')
+        if not uid:
+            raise ValueError(f"[FAIL-FAST] Party {s!r} not registered in parties table")
+        return uid
 
-    canonical_org_id: Dict[int, int] = {}
-    for _key, oids in split_groups.items():
-        canon = min(oids)
-        for oid_val in oids:
-            canonical_org_id[oid_val] = canon
-
-    def canon_oid(raw_oid: int) -> int:
-        return canonical_org_id.get(raw_oid, raw_oid)
-
-    org_cols = _table_columns(conn, 'organizations')
-    donor_cols = _table_columns(conn, 'donors')
-    inc_cols = _table_columns(conn, 'income_details')
-    exp_cols = _table_columns(conn, 'expense_details')
-    alias_map, entity_meta = _load_entity_resolution_maps(conn)
-
-    # 1. Reports & orgs for this fiscal year
-    org_eid_sel = "COALESCE(o.entity_id, '') AS org_entity_id" if 'entity_id' in org_cols else "'' AS org_entity_id"
+    # 1. Reports & orgs for this fiscal year (keyed by org unique_entity_id)
     reports = conn.execute(
-        f'''SELECT r.report_id, r.org_id, r.fiscal_year,
+        '''SELECT r.report_uid, r.org_unique_entity_id, r.fiscal_year,
                   COALESCE(r.income_current_year, 0) AS inc_curr,
                   COALESCE(r.total_expense, 0) AS exp_tot,
                   COALESCE(NULLIF(r.org_source_pdf_name, ''), NULLIF(o.org_source_pdf_name, ''), r.source_pdf_name, o.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
                   o.org_name, COALESCE(o.org_category, '') AS org_category,
-                  {org_eid_sel},
                   COALESCE(pf.pref_name, '') AS pref_name
            FROM reports r
-           JOIN organizations o ON o.org_id = r.org_id
+           JOIN organizations o ON o.unique_entity_id = r.org_unique_entity_id
            LEFT JOIN prefectures pf ON pf.pref_code = o.pref_code
            WHERE r.fiscal_year = ?''',
         (fy,),
     ).fetchall()
 
-    # Sum itemized income & expense per org_id
-    inc_eid_parts = []
-    if 'donor_entity_id' in inc_cols:
-        inc_eid_parts.append("NULLIF(i.donor_entity_id, '')")
-    if 'entity_id' in donor_cols:
-        inc_eid_parts.append("NULLIF(d.entity_id, '')")
-    inc_eid_expr = f"COALESCE({', '.join(inc_eid_parts)}, '')" if inc_eid_parts else "''"
+    # Sum itemized income & expense per org unique_entity_id
     inc_rows = conn.execute(
-        f'''SELECT r.org_id, i.donor_id, i.donor_type, i.payer_name,
-                  COALESCE(d.donor_key, '') AS donor_key,
-                  {inc_eid_expr} AS raw_entity_id,
+        '''SELECT r.org_unique_entity_id, i.donor_unique_entity_id, i.donor_type, i.payer_name,
+                  i.is_other_aggregate,
                   COALESCE(NULLIF(i.payer_prefecture, ''), '不明') AS pref,
                   COALESCE(NULLIF(i.occupation_category, ''), 'その他・不明') AS occ,
-                  COALESCE(NULLIF(d.occupation_raw, ''), NULLIF(i.payer_occupation, ''), NULLIF(i.occupation_category, ''), '職業未記載') AS occ_raw,
+                  COALESCE(NULLIF(i.payer_occupation, ''), NULLIF(i.occupation_category, ''), '職業未記載') AS occ_raw,
                   COALESCE(NULLIF(i.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), i.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
-                  SUM(i.amount) AS amt, COUNT(*) AS cnt
-           FROM income_details i
-           JOIN reports r ON r.report_id = i.report_id
-           LEFT JOIN donors d ON d.donor_id = i.donor_id
+                  SUM(i.amount) AS amt, COUNT(*) AS cnt, MAX(r.report_uid) AS report_uid
+           FROM income_lines i
+           JOIN reports r ON r.report_uid = i.report_uid
            WHERE r.fiscal_year = ? AND i.amount > 0
-           GROUP BY r.org_id, COALESCE(NULLIF({inc_eid_expr}, ''), NULLIF(d.donor_key, ''), i.payer_name), i.donor_type''',
+           GROUP BY r.org_unique_entity_id, i.donor_unique_entity_id, i.donor_type, i.is_other_aggregate''',
         (fy,),
     ).fetchall()
 
-    exp_eid_expr = "COALESCE(NULLIF(e.payee_entity_id, ''), '')" if 'payee_entity_id' in exp_cols else "''"
     exp_rows = conn.execute(
-        f'''SELECT r.org_id, e.recipient_type, e.recipient_org_id, e.payee_name,
-                  {exp_eid_expr} AS raw_entity_id,
+        '''SELECT r.org_unique_entity_id, e.recipient_type, e.recipient_org_unique_entity_id,
+                  e.payee_unique_entity_id, e.payee_name, e.is_other_aggregate,
                   COALESCE(NULLIF(e.payee_prefecture, ''), '不明') AS pref,
                   COALESCE(NULLIF(e.expense_group, ''), '') AS exp_group,
                   COALESCE(NULLIF(e.category, ''), '') AS cat,
-                  e.is_other_aggregate,
                   COALESCE(NULLIF(e.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), e.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
-                  SUM(e.amount) AS amt, COUNT(*) AS cnt
-           FROM expense_details e
-           JOIN reports r ON r.report_id = e.report_id
+                  SUM(e.amount) AS amt, COUNT(*) AS cnt, MAX(r.report_uid) AS report_uid
+           FROM expense_lines e
+           JOIN reports r ON r.report_uid = e.report_uid
            WHERE r.fiscal_year = ? AND e.amount > 0
-           GROUP BY r.org_id, e.recipient_type, COALESCE(e.recipient_org_id, -1), {exp_eid_expr}, e.payee_name, e.is_other_aggregate, COALESCE(NULLIF(e.expense_group, ''), ''), COALESCE(NULLIF(e.category, ''), '')''',
+           GROUP BY r.org_unique_entity_id, e.recipient_type, e.recipient_org_unique_entity_id,
+                    e.payee_unique_entity_id, e.is_other_aggregate,
+                    COALESCE(NULLIF(e.expense_group, ''), ''), COALESCE(NULLIF(e.category, ''), '')''',
         (fy,),
     ).fetchall()
 
-    inc_by_org: Dict[int, List[sqlite3.Row]] = defaultdict(list)
-    inc_sum_by_org: Dict[int, int] = defaultdict(int)
+    inc_by_org: Dict[str, List[sqlite3.Row]] = defaultdict(list)
+    inc_sum_by_org: Dict[str, int] = defaultdict(int)
     for r in inc_rows:
-        oid = canon_oid(int(r['org_id']))
-        inc_by_org[oid].append(r)
-        inc_sum_by_org[oid] += int(r['amt'])
+        org_uid = _resolve_eid(r['org_unique_entity_id'], redirect_map)
+        inc_by_org[org_uid].append(r)
+        if not int(r['is_other_aggregate'] or 0):
+            inc_sum_by_org[org_uid] += int(r['amt'])
 
-    exp_by_org: Dict[int, List[sqlite3.Row]] = defaultdict(list)
-    exp_sum_by_org: Dict[int, int] = defaultdict(int)
+    exp_by_org: Dict[str, List[sqlite3.Row]] = defaultdict(list)
+    exp_sum_by_org: Dict[str, int] = defaultdict(int)
     for r in exp_rows:
-        oid = canon_oid(int(r['org_id']))
-        exp_by_org[oid].append(r)
-        exp_sum_by_org[oid] += int(r['amt'])
+        org_uid = _resolve_eid(r['org_unique_entity_id'], redirect_map)
+        exp_by_org[org_uid].append(r)
+        if not int(r['is_other_aggregate'] or 0):
+            exp_sum_by_org[org_uid] += int(r['amt'])
 
-    # Aggregate report totals per canonical org_id (merging split-PDF reports)
-    org_meta: Dict[int, Dict[str, Any]] = {}
+    # Aggregate report totals per org_unique_entity_id
+    org_meta: Dict[str, Dict[str, Any]] = {}
     for r in reports:
-        oid = canon_oid(int(r['org_id']))
+        org_uid = _resolve_eid(r['org_unique_entity_id'], redirect_map)
+        if not fm_keys.is_valid_entity_id(org_uid):
+            raise ValueError(f"[FAIL-FAST] Invalid org_unique_entity_id in reports: {org_uid!r}")
         clean_name = normalize_org_name(r['org_name']) or r['org_name']
         cat = r['org_category'] or ''
-        if oid not in org_meta:
-            org_meta[oid] = {
-                'org_id': oid,
+        rep_uid = int(r['report_uid'])
+        rep_vol = int(r['inc_curr']) + int(r['exp_tot'])
+        if org_uid not in org_meta:
+            org_meta[org_uid] = {
+                'org_uid': org_uid,
+                'report_uid': rep_uid,
+                'best_rep_vol': rep_vol,
                 'org_name': clean_name,
                 'org_category': cat,
                 'pref_name': r['pref_name'],
-                'raw_org_eid': (r['org_entity_id'] or '').strip(),
                 'inc_curr': 0,
                 'exp_tot': 0,
                 'src_pdf': r['src_pdf'],
                 'src_pdf_url': r['src_pdf_url'],
             }
-        elif org_meta[oid]['org_category'] in ('', 'その他の政治団体') and cat and cat != 'その他の政治団体':
-            org_meta[oid]['org_category'] = cat
-        if not org_meta[oid]['raw_org_eid'] and r['org_entity_id']:
-            org_meta[oid]['raw_org_eid'] = (r['org_entity_id'] or '').strip()
-        org_meta[oid]['inc_curr'] += int(r['inc_curr'])
-        org_meta[oid]['exp_tot'] += int(r['exp_tot'])
-        if not org_meta[oid]['src_pdf'] and r['src_pdf']:
-            org_meta[oid]['src_pdf'] = r['src_pdf']
-        if not org_meta[oid]['src_pdf_url'] and r['src_pdf_url']:
-            org_meta[oid]['src_pdf_url'] = r['src_pdf_url']
+        else:
+            if rep_vol > org_meta[org_uid]['best_rep_vol']:
+                org_meta[org_uid]['report_uid'] = rep_uid
+                org_meta[org_uid]['best_rep_vol'] = rep_vol
+            if org_meta[org_uid]['org_category'] in ('', 'その他の政治団体') and cat and cat != 'その他の政治団体':
+                org_meta[org_uid]['org_category'] = cat
+        org_meta[org_uid]['inc_curr'] += int(r['inc_curr'])
+        org_meta[org_uid]['exp_tot'] += int(r['exp_tot'])
+        if not org_meta[org_uid]['src_pdf'] and r['src_pdf']:
+            org_meta[org_uid]['src_pdf'] = r['src_pdf']
+        if not org_meta[org_uid]['src_pdf_url'] and r['src_pdf_url']:
+            org_meta[org_uid]['src_pdf_url'] = r['src_pdf_url']
 
     # Filter out organizations where BOTH income AND expense are 0
-    active_orgs: Dict[int, Dict[str, Any]] = {}
-    for oid, om in org_meta.items():
-        eff_inc = max(om['inc_curr'], inc_sum_by_org.get(oid, 0))
-        eff_exp = max(om['exp_tot'], exp_sum_by_org.get(oid, 0))
+    active_orgs: Dict[str, Dict[str, Any]] = {}
+    for org_uid, om in org_meta.items():
+        eff_inc = max(om['inc_curr'], inc_sum_by_org.get(org_uid, 0))
+        eff_exp = max(om['exp_tot'], exp_sum_by_org.get(org_uid, 0))
         if eff_inc <= 0 and eff_exp <= 0:
             continue
         om['eff_inc'] = eff_inc
         om['eff_exp'] = eff_exp
         om['volume'] = eff_inc + eff_exp
-        om['entity_id'] = _resolve_eid(om.get('raw_org_eid'), alias_map)
-        active_orgs[oid] = om
-
-    active_org_by_eid: Dict[str, int] = {}
-    for oid in sorted(active_orgs.keys(), key=lambda x: -active_orgs[x]['volume']):
-        eid_val = active_orgs[oid]['entity_id']
-        if eid_val and eid_val not in active_org_by_eid:
-            active_org_by_eid[eid_val] = oid
+        om['unique_entity_id'] = org_uid
+        active_orgs[org_uid] = om
 
     # Load org -> party and org -> politician links
-    org_party_map: Dict[int, List[str]] = defaultdict(list)
+    org_party_map: Dict[str, List[str]] = defaultdict(list)
     for r in conn.execute(
-        '''SELECT opl.org_id, pt.party_name
-           FROM organization_party_links opl
-           JOIN parties pt ON pt.party_id = opl.party_id'''
+        '''SELECT opl.org_unique_entity_id, pt.party_name
+           FROM org_party_links opl
+           JOIN parties pt ON pt.unique_entity_id = opl.party_unique_entity_id
+           ORDER BY opl.is_headquarters DESC'''
     ).fetchall():
-        oid = canon_oid(int(r['org_id']))
-        if oid in active_orgs and r['party_name'] not in org_party_map[oid]:
-            org_party_map[oid].append(r['party_name'])
+        org_uid = _resolve_eid(r['org_unique_entity_id'], redirect_map)
+        if org_uid in active_orgs and r['party_name'] not in org_party_map[org_uid]:
+            org_party_map[org_uid].append(r['party_name'])
 
-    org_pol_map: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-    org_pol_seen: Dict[int, set[int]] = defaultdict(set)
-    pol_info: Dict[int, Dict[str, Any]] = {}
+    org_pol_map: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    org_pol_seen: Dict[str, set[str]] = defaultdict(set)
+    pol_info: Dict[str, Dict[str, Any]] = {}
     for r in conn.execute(
-        '''SELECT opol.org_id, p.politician_id, p.diet_member_id, p.name, p.house, p.party,
-                  COALESCE(pf.pref_name, '') AS pref_name
-           FROM organization_politician_links opol
-           JOIN politicians p ON p.politician_id = opol.politician_id
+        '''SELECT opol.org_unique_entity_id, p.unique_entity_id AS pol_uid, p.diet_member_id,
+                  p.name, p.house, p.party, COALESCE(pf.pref_name, '') AS pref_name
+           FROM org_politician_links opol
+           JOIN politicians p ON p.unique_entity_id = opol.politician_unique_entity_id
            LEFT JOIN prefectures pf ON pf.pref_code = p.pref_code
-           GROUP BY opol.org_id, p.politician_id'''
+           WHERE opol.fiscal_year = ?
+           GROUP BY opol.org_unique_entity_id, p.unique_entity_id''',
+        (fy,),
     ).fetchall():
-        oid = canon_oid(int(r['org_id']))
-        if oid not in active_orgs:
+        org_uid = _resolve_eid(r['org_unique_entity_id'], redirect_map)
+        if org_uid not in active_orgs:
             continue
-        pid = int(r['politician_id'])
-        if pid in org_pol_seen[oid]:
+        pol_uid = _resolve_eid(r['pol_uid'], redirect_map)
+        if not fm_keys.is_valid_entity_id(pol_uid):
+            raise ValueError(f"[FAIL-FAST] Invalid politician unique_entity_id: {pol_uid!r}")
+        if pol_uid in org_pol_seen[org_uid]:
             continue
-        org_pol_seen[oid].add(pid)
+        org_pol_seen[org_uid].add(pol_uid)
         p_obj = {
-            'politician_id': pid,
+            'unique_entity_id': pol_uid,
             'diet_member_id': r['diet_member_id'] or '',
             'name': r['name'],
             'house': r['house'] or '',
             'party': r['party'] or '無所属',
             'pref_name': r['pref_name'] or '',
         }
-        pol_info[pid] = p_obj
-        org_pol_map[oid].append(p_obj)
-        if p_obj['party'] and p_obj['party'] not in org_party_map[oid]:
-            org_party_map[oid].append(p_obj['party'])
+        pol_info[pol_uid] = p_obj
+        org_pol_map[org_uid].append(p_obj)
+        if p_obj['party'] and p_obj['party'] not in org_party_map[org_uid]:
+            org_party_map[org_uid].append(p_obj['party'])
 
     nodes: Dict[str, Dict[str, Any]] = {}
     edges: Dict[str, Dict[str, Any]] = {}
@@ -886,10 +871,13 @@ def build_graph_for_year(
                 'house': kwargs.get('house', ''),
                 'source_pdf_name': kwargs.get('source_pdf_name', ''),
                 'source_pdf_url': _safe_http_url(kwargs.get('source_pdf_url', '')),
+                'report_uid': int(kwargs.get('report_uid', 0) or 0),
             }
         else:
             n = nodes[nid]
             n['lod_tier'] = min(n['lod_tier'], kwargs.get('lod_tier', 3))
+            if not n['report_uid'] and kwargs.get('report_uid'):
+                n['report_uid'] = int(kwargs['report_uid'])
             if not n['source_pdf_url']:
                 safe_url = _safe_http_url(kwargs.get('source_pdf_url', ''))
                 if safe_url:
@@ -913,14 +901,27 @@ def build_graph_for_year(
             ):
                 n['label'] = in_label
 
-    def add_edge(src: str, tgt: str, etype: str, amount: int, tx_count: int, lod_tier: int, category: str = '', src_pdf: str = '', src_pdf_url: str = ''):
+    def add_edge(
+        src: str,
+        tgt: str,
+        etype: str,
+        amount: int,
+        tx_count: int,
+        lod_tier: int,
+        category: str = '',
+        src_pdf: str = '',
+        src_pdf_url: str = '',
+        report_uid: int = 0,
+    ):
         if src == tgt:
             return
-        eid = f'{etype}:{category}:{src}->{tgt}' if (etype == 'expense' and category) else f'{etype}:{src}->{tgt}'
+        eid = fm_keys.make_edge_id(fy, src, tgt, etype, category)
         if eid in edges:
             edges[eid]['amount'] += amount
             edges[eid]['tx_count'] += tx_count
             edges[eid]['lod_tier'] = min(edges[eid]['lod_tier'], lod_tier)
+            if not edges[eid]['report_uid'] and report_uid:
+                edges[eid]['report_uid'] = int(report_uid)
         else:
             edges[eid] = {
                 'fiscal_year': fy,
@@ -934,21 +935,22 @@ def build_graph_for_year(
                 'category': category,
                 'source_pdf_name': src_pdf,
                 'source_pdf_url': _safe_http_url(src_pdf_url),
+                'report_uid': int(report_uid or 0),
             }
 
     # Rank active orgs by volume to assign lod_tier=1 to top 120 or >= 5M yen or having expense details
-    sorted_oids = sorted(active_orgs.keys(), key=lambda oid: -active_orgs[oid]['volume'])
-    top_tier1_orgs = set(sorted_oids[:120])
+    sorted_org_uids = sorted(active_orgs.keys(), key=lambda uid: -active_orgs[uid]['volume'])
+    top_tier1_orgs = set(sorted_org_uids[:120])
 
     party_vol: Dict[str, int] = defaultdict(int)
-    pol_vol: Dict[int, Tuple[int, int]] = defaultdict(lambda: (0, 0))
+    pol_vol: Dict[str, Tuple[int, int]] = defaultdict(lambda: (0, 0))
 
     # 2. Add party, politician, and organization nodes + affiliation edges
-    for oid, om in active_orgs.items():
-        parties = org_party_map.get(oid, [])
+    for org_uid, om in active_orgs.items():
+        parties = org_party_map.get(org_uid, [])
         primary_party = parties[0] if parties else '無所属'
-        org_nid = f'org:{oid}'
-        org_lod = 1 if (oid in top_tier1_orgs or om['volume'] >= 5_000_000 or oid in exp_by_org) else 2
+        org_nid = fm_keys.make_node_id(org_uid)
+        org_lod = 1 if (org_uid in top_tier1_orgs or om['volume'] >= 5_000_000 or org_uid in exp_by_org) else 2
         ensure_node(
             org_nid,
             node_type='organization',
@@ -960,13 +962,14 @@ def build_graph_for_year(
             prefecture=om['pref_name'],
             source_pdf_name=om['src_pdf'],
             source_pdf_url=om['src_pdf_url'],
+            report_uid=om['report_uid'],
         )
         nodes[org_nid]['total_in'] = om['eff_inc']
         nodes[org_nid]['total_out'] = om['eff_exp']
         nodes[org_nid]['total_volume'] = om['volume']
 
         party_vol[primary_party] += om['volume']
-        p_nid = f'party:{primary_party}'
+        p_nid = fm_keys.make_node_id(get_party_uid(primary_party))
         ensure_node(
             p_nid,
             node_type='party',
@@ -976,11 +979,11 @@ def build_graph_for_year(
             lod_tier=1,
         )
 
-        pols = org_pol_map.get(oid, [])
+        pols = org_pol_map.get(org_uid, [])
         if pols:
             for pol in pols:
-                pid = pol['politician_id']
-                pol_nid = f'pol:{pid}'
+                pol_uid = pol['unique_entity_id']
+                pol_nid = fm_keys.make_node_id(pol_uid)
                 pol_party = pol['party'] or primary_party
                 ensure_node(
                     pol_nid,
@@ -993,10 +996,10 @@ def build_graph_for_year(
                     diet_member_id=pol['diet_member_id'],
                     house=pol['house'],
                 )
-                prev_in, prev_out = pol_vol[pid]
-                pol_vol[pid] = (prev_in + om['eff_inc'], prev_out + om['eff_exp'])
+                prev_in, prev_out = pol_vol[pol_uid]
+                pol_vol[pol_uid] = (prev_in + om['eff_inc'], prev_out + om['eff_exp'])
                 # Party -> Politician affiliation
-                pol_p_nid = f'party:{pol_party}'
+                pol_p_nid = fm_keys.make_node_id(get_party_uid(pol_party))
                 ensure_node(
                     pol_p_nid,
                     node_type='party',
@@ -1006,50 +1009,50 @@ def build_graph_for_year(
                     lod_tier=1,
                 )
                 add_edge(pol_p_nid, pol_nid, 'affiliation', 0, 1, 1 if org_lod == 1 else 2, '所属政党')
-                add_edge(pol_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '関係政治団体', om['src_pdf'])
+                add_edge(pol_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '関係政治団体', om['src_pdf'], '', om['report_uid'])
         else:
-            add_edge(p_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '政党紐づけ', om['src_pdf'])
+            add_edge(p_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '政党紐づけ', om['src_pdf'], '', om['report_uid'])
 
     # Update party & politician aggregated volumes
     for pname, vol in party_vol.items():
-        pnid = f'party:{pname}'
+        pnid = fm_keys.make_node_id(get_party_uid(pname))
         if pnid in nodes:
             nodes[pnid]['total_volume'] = vol
-    for pid, (pin, pout) in pol_vol.items():
-        pol_nid = f'pol:{pid}'
+    for pol_uid, (pin, pout) in pol_vol.items():
+        pol_nid = fm_keys.make_node_id(pol_uid)
         if pol_nid in nodes:
             nodes[pol_nid]['total_in'] = pin
             nodes[pol_nid]['total_out'] = pout
             nodes[pol_nid]['total_volume'] = pin + pout
 
-    # 3. Add income edges (donor -> org) & other_income aggregate
-    for oid, om in active_orgs.items():
-        org_nid = f'org:{oid}'
+    # 3. Add income edges (donor -> org) & other_income synthetic aggregate
+    for org_uid, om in active_orgs.items():
+        org_nid = fm_keys.make_node_id(org_uid)
         primary_party = nodes[org_nid]['party_name']
         itemized_inc = 0
-        for ir in inc_by_org.get(oid, []):
+        for ir in inc_by_org.get(org_uid, []):
+            if int(ir['is_other_aggregate'] or 0):
+                continue  # Folded into {org_uid}#other_in below
             amt = int(ir['amt'])
             cnt = int(ir['cnt'])
+            rep_uid = int(ir['report_uid'] or om['report_uid'])
             itemized_inc += amt
             dtype = ir['donor_type'] or '個人'
             dname = (ir['payer_name'] or '不明').strip()
-            dkey = ir['donor_key'] or hashlib.sha256(f'{dtype}|{dname}'.encode('utf-8')).hexdigest()[:16]
             pref = (ir['pref'] or '不明').strip() or '不明'
             occ_raw = (ir['occ_raw'] or '職業未記載').strip() or '職業未記載'
-            eid = _resolve_eid(ir['raw_entity_id'], alias_map)
-            target_org_oid = active_org_by_eid.get(eid) if eid else None
+            donor_uid = _resolve_eid(ir['donor_unique_entity_id'], redirect_map)
+            dnid = fm_keys.make_node_id(donor_uid)
 
-            if target_org_oid is not None:
-                dnid = f'org:{target_org_oid}'
+            if donor_uid in active_orgs:
                 elod = 1 if amt >= 1_000_000 else 2
-                add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'])
+                add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
                 continue
 
-            emeta = entity_meta.get(eid, {}) if eid else {}
-            bucket = _classify_counterparty(dtype, eid, emeta)
+            emeta = entity_meta.get(donor_uid, {})
+            bucket = _classify_counterparty(dtype, donor_uid, emeta)
             eff_pref = pref if pref != '不明' else (emeta.get('prefecture') or '不明')
             if bucket == 'individual':
-                dnid = f'indiv:{eid or dkey}'
                 ntype = 'individual'
                 dcolor = '#94A3B8'
                 elod = 2 if amt >= 500_000 else 3
@@ -1058,7 +1061,6 @@ def build_graph_for_year(
                 node_cat = '個人'
                 node_occ = eff_occ
             elif bucket == 'political_org':
-                dnid = f'extorg:{eid or dkey}'
                 ntype = 'corp'
                 dcolor = '#8B5CF6'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
@@ -1066,7 +1068,6 @@ def build_graph_for_year(
                 node_cat = '政治団体'
                 node_occ = ir['occ']
             else:
-                dnid = f'corp:{eid or dkey}'
                 ntype = 'corp'
                 dcolor = '#F59E0B'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
@@ -1089,11 +1090,11 @@ def build_graph_for_year(
             )
             nodes[dnid]['total_out'] += amt
             nodes[dnid]['total_volume'] += amt
-            add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'])
+            add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
 
         rem_inc = max(0, om['eff_inc'] - itemized_inc)
         if rem_inc > 0:
-            oin_nid = f'other_inc:{oid}'
+            oin_nid = fm_keys.make_node_id(org_uid, 'other_in')
             ensure_node(
                 oin_nid,
                 node_type='other_income',
@@ -1105,38 +1106,39 @@ def build_graph_for_year(
                 prefecture=om['pref_name'],
                 source_pdf_name=om['src_pdf'],
                 source_pdf_url=om['src_pdf_url'],
+                report_uid=om['report_uid'],
             )
             nodes[oin_nid]['total_out'] = rem_inc
             nodes[oin_nid]['total_volume'] = rem_inc
-            add_edge(oin_nid, org_nid, 'income', rem_inc, 1, 2, 'その他の収入', om['src_pdf'], om['src_pdf_url'])
+            add_edge(oin_nid, org_nid, 'income', rem_inc, 1, 2, 'その他の収入', om['src_pdf'], om['src_pdf_url'], om['report_uid'])
 
-        # 4. Add expense edges (org -> recipient) & other_expense aggregate
+        # 4. Add expense edges (org -> recipient) & other_expense synthetic aggregate
         itemized_exp = 0
-        for er in exp_by_org.get(oid, []):
-            if er['is_other_aggregate']:
-                continue  # Folded into other_expense below
+        for er in exp_by_org.get(org_uid, []):
+            if int(er['is_other_aggregate'] or 0):
+                continue  # Folded into {org_uid}#other_out below
             amt = int(er['amt'])
             cnt = int(er['cnt'])
+            rep_uid = int(er['report_uid'] or om['report_uid'])
             itemized_exp += amt
             rtype = er['recipient_type'] or '不明'
             rname = (er['payee_name'] or '不明').strip()
-            rec_oid_raw = er['recipient_org_id']
-            rec_oid = canon_oid(int(rec_oid_raw)) if rec_oid_raw is not None else None
-            eid = _resolve_eid(er['raw_entity_id'], alias_map)
-            if (rec_oid is None or rec_oid not in active_orgs) and eid and eid in active_org_by_eid:
-                rec_oid = active_org_by_eid[eid]
+            rec_org_uid = _resolve_eid(er['recipient_org_unique_entity_id'], redirect_map)
+            payee_uid = _resolve_eid(er['payee_unique_entity_id'], redirect_map)
+            if (not rec_org_uid or rec_org_uid not in active_orgs) and payee_uid and payee_uid in active_orgs:
+                rec_org_uid = payee_uid
 
-            if rec_oid is not None and rec_oid in active_orgs:
-                rnid = f'org:{rec_oid}'
+            if rec_org_uid and rec_org_uid in active_orgs:
+                rnid = fm_keys.make_node_id(rec_org_uid)
                 elod = 1 if amt >= 1_000_000 else 2
             else:
-                emeta = entity_meta.get(eid, {}) if eid else {}
-                bucket = _classify_counterparty(rtype, eid, emeta)
-                rkey = hashlib.sha256(f'{rtype}|{rname}|{er["pref"]}'.encode('utf-8')).hexdigest()[:16]
+                target_uid = payee_uid or rec_org_uid
+                rnid = fm_keys.make_node_id(target_uid)
+                emeta = entity_meta.get(target_uid, {})
+                bucket = _classify_counterparty(rtype, target_uid, emeta)
                 rpref_raw = (er['pref'] or '不明').strip() or '不明'
                 rpref = rpref_raw if rpref_raw != '不明' else (emeta.get('prefecture') or '不明')
                 if bucket == 'individual':
-                    rnid = f'indiv:{eid}' if eid else f'indiv_exp:{rkey}'
                     ntype = 'individual'
                     rcolor = '#94A3B8'
                     elod = 2 if amt >= 500_000 else 3
@@ -1148,7 +1150,6 @@ def build_graph_for_year(
                     node_cat = '個人'
                     node_occ = ent_occ
                 elif bucket == 'political_org':
-                    rnid = f'extorg:{eid}' if eid else f'corp_exp:{rkey}'
                     ntype = 'corp'
                     rcolor = '#8B5CF6'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
@@ -1156,7 +1157,6 @@ def build_graph_for_year(
                     node_cat = '政治団体'
                     node_occ = ''
                 else:
-                    rnid = f'corp:{eid}' if eid else f'corp_exp:{rkey}'
                     ntype = 'corp'
                     rcolor = '#F59E0B'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
@@ -1185,11 +1185,11 @@ def build_graph_for_year(
                 edge_cat = f'{exp_group}/{exp_cat}'
             else:
                 edge_cat = exp_cat or exp_group or '支出'
-            add_edge(org_nid, rnid, 'expense', amt, cnt, elod, edge_cat, er['src_pdf'], er['src_pdf_url'])
+            add_edge(org_nid, rnid, 'expense', amt, cnt, elod, edge_cat, er['src_pdf'], er['src_pdf_url'], rep_uid)
 
         rem_exp = max(0, om['eff_exp'] - itemized_exp)
         if rem_exp > 0:
-            oex_nid = f'other_exp:{oid}'
+            oex_nid = fm_keys.make_node_id(org_uid, 'other_out')
             ensure_node(
                 oex_nid,
                 node_type='other_expense',
@@ -1201,17 +1201,18 @@ def build_graph_for_year(
                 prefecture=om['pref_name'],
                 source_pdf_name=om['src_pdf'],
                 source_pdf_url=om['src_pdf_url'],
+                report_uid=om['report_uid'],
             )
             nodes[oex_nid]['total_in'] = rem_exp
             nodes[oex_nid]['total_volume'] = rem_exp
-            add_edge(org_nid, oex_nid, 'expense', rem_exp, 1, 2, 'その他の支出', om['src_pdf'], om['src_pdf_url'])
+            add_edge(org_nid, oex_nid, 'expense', rem_exp, 1, 2, 'その他の支出', om['src_pdf'], om['src_pdf_url'], om['report_uid'])
 
     # 5. Precompute 5-band + vertical party lane coordinates & pack Tier 1-2 without 4+ pileups
-    apply_five_band_layout(nodes, edges, org_pol_map)
+    apply_five_band_layout(nodes, edges, org_pol_map, party_uid_by_name)
 
     meta = {
         'fiscal_year': fy,
-        'label': FY_LABELS.get(fy, fy),
+        'label': fm_keys.fiscal_year_label(fy),
         'org_count': len(active_orgs),
         'node_count': len(nodes),
         'edge_count': len(edges),
@@ -1256,12 +1257,12 @@ def write_sql_batches(
             for n in chunk:
                 stmts.append(
                     "INSERT OR REPLACE INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
-                    "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url) VALUES ("
+                    "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid) VALUES ("
                     f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
                     f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
                     f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
                     f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
-                    f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])});"
+                    f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])}, {int(n.get('report_uid') or 0)});"
                 )
             emit(stmts)
 
@@ -1275,10 +1276,10 @@ def write_sql_batches(
             stmts = []
             for e in chunk:
                 stmts.append(
-                    "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url) VALUES ("
+                    "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid) VALUES ("
                     f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
                     f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
-                    f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])});"
+                    f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])}, {int(e.get('report_uid') or 0)});"
                 )
             emit(stmts)
 
@@ -1310,7 +1311,7 @@ def write_sql_batches(
     def _add_w0_node(nk: Tuple[str, str]) -> bool:
         if nk in w0_node_keys or nk not in node_map:
             return nk in w0_node_keys
-        if 2 * (len(w0_node_keys) + 1) + 4 * len(w0_edge_keys) > budget:
+        if 3 * (len(w0_node_keys) + 1) + 4 * len(w0_edge_keys) > budget:
             return False
         w0_node_keys.add(nk)
         return True
@@ -1327,7 +1328,7 @@ def write_sql_batches(
             new_n += 1
         if tk in node_map and tk not in w0_node_keys and tk != sk:
             new_n += 1
-        if 2 * (len(w0_node_keys) + new_n) + 4 * (len(w0_edge_keys) + 1) > budget:
+        if 3 * (len(w0_node_keys) + new_n) + 4 * (len(w0_edge_keys) + 1) > budget:
             return False
         if sk in node_map:
             w0_node_keys.add(sk)
@@ -1352,21 +1353,23 @@ def write_sql_batches(
         fy = str(e['fiscal_year'])
         src = str(e.get('source_id') or '')
         tgt = str(e.get('target_id') or '')
-        if src.startswith('pol:') and tgt.startswith('org:'):
+        src_type = node_map.get((fy, src), {}).get('node_type')
+        tgt_type = node_map.get((fy, tgt), {}).get('node_type')
+        if src_type == 'politician' and tgt_type == 'organization':
             diet_linked_orgs.add((fy, tgt))
-        elif tgt.startswith('pol:') and src.startswith('org:'):
+        elif tgt_type == 'politician' and src_type == 'organization':
             diet_linked_orgs.add((fy, src))
 
     mvp_org_candidates: set[Tuple[str, str]] = set(diet_linked_orgs)
     for nk, nd in node_map.items():
-        if nk[1].startswith('org:') and nd.get('org_category') in ('政党', '政治資金団体'):
+        if nd.get('node_type') == 'organization' and nd.get('org_category') in ('政党', '政治資金団体'):
             mvp_org_candidates.add(nk)
     r7_top_orgs = sorted(
-        (nk for nk in node_map if nk[0] == 'R7' and nk[1].startswith('org:')),
+        (nk for nk, nd in node_map.items() if nk[0] == 'R7' and nd.get('node_type') == 'organization'),
         key=lambda nk: (-int(node_map[nk].get('total_volume') or 0), nk[1]),
     )[:400]
     r6_top_orgs = sorted(
-        (nk for nk in node_map if nk[0] == 'R6' and nk[1].startswith('org:')),
+        (nk for nk, nd in node_map.items() if nk[0] == 'R6' and nd.get('node_type') == 'organization'),
         key=lambda nk: (-int(node_map[nk].get('total_volume') or 0), nk[1]),
     )[:100]
     mvp_org_candidates.update(r7_top_orgs)
@@ -1398,7 +1401,7 @@ def write_sql_batches(
     for e in aff_edges:
         _try_add_edge_to_w0(e)
 
-    # 0-B: Incident fund-flow & other_inc/other_exp edges for MVP orgs
+    # 0-B: Incident fund-flow & #other_in/#other_out edges for MVP orgs
     incident_by_org: Dict[Tuple[str, str], List[Tuple[int, int, str, Dict[str, Any]]]] = defaultdict(list)
     for e in all_edges:
         if e.get('edge_type') == 'affiliation':
@@ -1408,12 +1411,12 @@ def write_sql_batches(
         tgt = str(e.get('target_id') or '')
         amt = int(e.get('amount') or 0)
         eid = str(e['edge_id'])
-        if src.startswith('other_inc:'):
-            ok = (fy, f"org:{src.split(':', 1)[1]}")
+        if src.endswith('#other_in'):
+            ok = (fy, src.split('#', 1)[0])
             if ok in w0_node_keys:
                 incident_by_org[ok].append((0, -amt, eid, e))
-        elif tgt.startswith('other_exp:'):
-            ok = (fy, f"org:{tgt.split(':', 1)[1]}")
+        elif tgt.endswith('#other_out'):
+            ok = (fy, tgt.split('#', 1)[0])
             if ok in w0_node_keys:
                 incident_by_org[ok].append((0, -amt, eid, e))
         else:
@@ -1435,7 +1438,7 @@ def write_sql_batches(
         if len(items) > max_q_len:
             max_q_len = len(items)
 
-    # Give top 250 MVP orgs their first 15 flows/other_*, then round-robin to fill Wave 0 budget
+    # Give top 250 MVP orgs their first 15 flows/#other_*, then round-robin to fill Wave 0 budget
     active_mvp_orgs = [ok for ok in ordered_mvp_orgs if ok in org_edge_queues]
     for ok in active_mvp_orgs[:250]:
         for e in org_edge_queues[ok][:15]:
@@ -1450,7 +1453,7 @@ def write_sql_batches(
                 if r_idx < len(q):
                     if _try_add_edge_to_w0(q[r_idx]):
                         added_any = True
-                    elif 2 * len(w0_node_keys) + 4 * len(w0_edge_keys) + 4 > budget:
+                    elif 3 * len(w0_node_keys) + 4 * len(w0_edge_keys) + 4 > budget:
                         budget_full = True
                         break
             if budget_full or not added_any:
@@ -1469,7 +1472,7 @@ def write_sql_batches(
         fy = str(e['fiscal_year'])
         src = str(e.get('source_id') or '')
         tgt = str(e.get('target_id') or '')
-        if lod == 1 or fy == 'R6' or src.startswith('other_inc:') or tgt.startswith('other_exp:'):
+        if lod == 1 or fy == 'R6' or src.endswith('#other_in') or tgt.endswith('#other_out'):
             wave = 0
         elif lod == 2:
             wave = 1
@@ -1530,6 +1533,7 @@ STATIC_NODE_COLS = [
     'house',
     'source_pdf_name',
     'source_pdf_url',
+    'report_uid',
 ]
 
 STATIC_EDGE_COLS = [
@@ -1544,6 +1548,7 @@ STATIC_EDGE_COLS = [
     'category',
     'source_pdf_name',
     'source_pdf_url',
+    'report_uid',
 ]
 
 STATIC_SEARCH_COLS = [
@@ -1669,7 +1674,7 @@ def write_static_snapshots(
     for e in all_edges:
         src = str(e.get('source_id') or '')
         tgt = str(e.get('target_id') or '')
-        if src.startswith('other_inc:') or tgt.startswith('other_exp:'):
+        if src.endswith('#other_in') or tgt.endswith('#other_out'):
             continue
         edges_by_fy[str(e['fiscal_year'])].append(e)
 
@@ -1804,7 +1809,7 @@ def main():
     parser.add_argument('--out-dir', default=None, help='SQLバッチ出力先ディレクトリ')
     parser.add_argument('--static-dir', default=None, help='静的JSONスナップショット出力先ディレクトリ（未指定時は public/data）')
     parser.add_argument('--static-only', action='store_true', help='SQLバッチを生成せず静的JSONスナップショットのみ出力する')
-    parser.add_argument('--years', default='R7,R6', help='対象年度カンマ区切り')
+    parser.add_argument('--years', default='R7', help='対象年度カンマ区切り')
     args = parser.parse_args()
 
     db_path, palette_path = resolve_giin_paths(args.giin_dir, args.db, args.palette)

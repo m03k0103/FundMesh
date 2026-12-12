@@ -42,6 +42,7 @@ export interface GraphNodeRow {
   house: string;
   source_pdf_name: string;
   source_pdf_url: string;
+  report_uid?: number;
 }
 
 export interface GraphEdgeRow {
@@ -56,6 +57,7 @@ export interface GraphEdgeRow {
   category: string;
   source_pdf_name: string;
   source_pdf_url: string;
+  report_uid?: number;
 }
 
 export interface GraphChunkResponse {

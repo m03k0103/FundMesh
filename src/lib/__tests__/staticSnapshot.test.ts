@@ -11,6 +11,14 @@ import {
 } from '../api';
 
 describe('staticSnapshot helpers', () => {
+  const UID_ORG1 = 'D000000000001';
+  const UID_ORG2 = 'D000000000002';
+  const UID_POL1 = 'M000000000001';
+  const UID_CORP1 = 'U000000000001';
+  const UID_CORP2 = 'U000000000002';
+  const UID_CORP3 = 'U000000000003';
+  const UID_INDIV4 = 'P000000000004';
+
   it('unpacks compact graph node and edge tuples into typed row objects', () => {
     const payload: CompactGraphPayload = {
       fiscal_year: 'R7',
@@ -36,11 +44,12 @@ describe('staticSnapshot helpers', () => {
         'house',
         'source_pdf_name',
         'source_pdf_url',
+        'report_uid',
       ],
       nodes: [
         [
           'R7',
-          'org:1',
+          UID_ORG1,
           'organization',
           '自由民主党本部',
           '自民',
@@ -59,6 +68,7 @@ describe('staticSnapshot helpers', () => {
           '',
           '001.pdf',
           'https://example.com/001.pdf',
+          9001,
         ],
       ],
       edge_cols: [
@@ -73,13 +83,14 @@ describe('staticSnapshot helpers', () => {
         'category',
         'source_pdf_name',
         'source_pdf_url',
+        'report_uid',
       ],
       edges: [
         [
           'R7',
-          'e:1',
-          'corp:1',
-          'org:1',
+          `R7:${UID_CORP1}>${UID_ORG1}:income:1234abcd`,
+          UID_CORP1,
+          UID_ORG1,
           'income',
           1000,
           1,
@@ -87,6 +98,7 @@ describe('staticSnapshot helpers', () => {
           '法人寄附',
           '001.pdf',
           'https://example.com/001.pdf',
+          9001,
         ],
       ],
     };
@@ -95,12 +107,14 @@ describe('staticSnapshot helpers', () => {
     expect(result.fiscal_year).toBe('R7');
     expect(result.lod).toBe(1);
     expect(result.nodes).toHaveLength(1);
-    expect(result.nodes[0].node_id).toBe('org:1');
+    expect(result.nodes[0].node_id).toBe(UID_ORG1);
+    expect(result.nodes[0].report_uid).toBe(9001);
     expect(result.nodes[0].x).toBe(10.5);
     expect(result.nodes[0].source_pdf_url).toBe('https://example.com/001.pdf');
     expect(result.edges).toHaveLength(1);
-    expect(result.edges[0].edge_id).toBe('e:1');
+    expect(result.edges[0].edge_id).toBe(`R7:${UID_CORP1}>${UID_ORG1}:income:1234abcd`);
     expect(result.edges[0].amount).toBe(1000);
+    expect(result.edges[0].report_uid).toBe(9001);
   });
 
   it('unpacks search index and filters 1-2 char Japanese queries preserving volume order and limit', () => {
@@ -120,10 +134,10 @@ describe('staticSnapshot helpers', () => {
         'prefecture',
       ],
       rows: [
-        ['pol:1', 'politician', '岸田 文雄', '自民', '#1E40AF', 1, 2, 10, 500_000_000, 1, '広島県'],
-        ['org:2', 'organization', '自由民主党東京都支部', '自民', '#1E40AF', 3, 4, 9, 300_000_000, 1, '東京都'],
-        ['corp:3', 'corp', '東京印刷株式会社', '', '#F59E0B', 5, 6, 4, 200_000, 3, '東京都'],
-        ['indiv:4', 'individual', '個人（東京都・会社員）', '', '#94A3B8', 7, 8, 3, 50_000, 3, '東京都'],
+        [UID_POL1, 'politician', '岸田 文雄', '自民', '#1E40AF', 1, 2, 10, 500_000_000, 1, '広島県'],
+        [UID_ORG2, 'organization', '自由民主党東京都支部', '自民', '#1E40AF', 3, 4, 9, 300_000_000, 1, '東京都'],
+        [UID_CORP3, 'corp', '東京印刷株式会社', '', '#F59E0B', 5, 6, 4, 200_000, 3, '東京都'],
+        [UID_INDIV4, 'individual', '個人（東京都・会社員）', '', '#94A3B8', 7, 8, 3, 50_000, 3, '東京都'],
       ],
     };
 
@@ -133,19 +147,20 @@ describe('staticSnapshot helpers', () => {
     expect(unpacked[0].total_in).toBe(0);
 
     // 2-char kanji query on label
-    expect(filterSearchRows(unpacked, '岸田', 15).map((r) => r.node_id)).toEqual(['pol:1']);
+    expect(filterSearchRows(unpacked, '岸田', 15).map((r) => r.node_id)).toEqual([UID_POL1]);
 
     // 2-char kanji query matching party_name across multiple rows
-    expect(filterSearchRows(unpacked, '自民', 15).map((r) => r.node_id)).toEqual(['pol:1', 'org:2']);
+    expect(filterSearchRows(unpacked, '自民', 15).map((r) => r.node_id)).toEqual([UID_POL1, UID_ORG2]);
 
     // Prefecture match including Tier 3 nodes, respecting limit truncation
-    expect(filterSearchRows(unpacked, '東京', 2).map((r) => r.node_id)).toEqual(['org:2', 'corp:3']);
+    expect(filterSearchRows(unpacked, '東京', 2).map((r) => r.node_id)).toEqual([UID_ORG2, UID_CORP3]);
 
     // Empty / whitespace query
     expect(filterSearchRows(unpacked, '   ', 15)).toEqual([]);
   });
 
   it('fetches and merges multi-chunk graph and search manifests seamlessly', async () => {
+    const edgeId = `R9:${UID_CORP2}>${UID_ORG1}:income:1234abcd`;
     const mockRoutes: Record<string, unknown> = {
       '/data/graph_R9_t2.json': {
         fiscal_year: 'R9',
@@ -155,18 +170,18 @@ describe('staticSnapshot helpers', () => {
       '/data/graph_R9_t2_p1.json': {
         fiscal_year: 'R9',
         lod: 2,
-        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url'],
-        nodes: [['R9', 'org:1', 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 100, 50, 150, 2, '政党', '東京都', '', '', '', 'a.pdf', '']],
-        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url'],
+        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
+        nodes: [['R9', UID_ORG1, 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 100, 50, 150, 2, '政党', '東京都', '', '', '', 'a.pdf', '', 9001]],
+        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
         edges: [],
       },
       '/data/graph_R9_t2_p2.json': {
         fiscal_year: 'R9',
         lod: 2,
-        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url'],
-        nodes: [['R9', 'corp:2', 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 0, 100, 100, 2, '', '東京都', '', '', '', 'a.pdf', '']],
-        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url'],
-        edges: [['R9', 'e:1', 'corp:2', 'org:1', 'income', 100, 1, 2, '法人寄附', 'a.pdf', '']],
+        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
+        nodes: [['R9', UID_CORP2, 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 0, 100, 100, 2, '', '東京都', '', '', '', 'a.pdf', '', 0]],
+        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
+        edges: [['R9', edgeId, UID_CORP2, UID_ORG1, 'income', 100, 1, 2, '法人寄附', 'a.pdf', '', 9001]],
       },
       '/data/search_R9_all.json': {
         fiscal_year: 'R9',
@@ -175,12 +190,12 @@ describe('staticSnapshot helpers', () => {
       '/data/search_R9_all_p1.json': {
         fiscal_year: 'R9',
         cols: ['node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_volume', 'lod_tier', 'prefecture'],
-        rows: [['org:1', 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 150, 2, '東京都']],
+        rows: [[UID_ORG1, 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 150, 2, '東京都']],
       },
       '/data/search_R9_all_p2.json': {
         fiscal_year: 'R9',
         cols: ['node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_volume', 'lod_tier', 'prefecture'],
-        rows: [['corp:2', 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 100, 2, '東京都']],
+        rows: [[UID_CORP2, 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 100, 2, '東京都']],
       },
     };
 
@@ -199,12 +214,12 @@ describe('staticSnapshot helpers', () => {
     try {
       const tier2 = await fetchStaticGraphTier('R9', 2);
       expect(tier2).not.toBeNull();
-      expect(tier2!.nodes.map((n) => n.node_id)).toEqual(['org:1', 'corp:2']);
-      expect(tier2!.edges.map((e) => e.edge_id)).toEqual(['e:1']);
+      expect(tier2!.nodes.map((n) => n.node_id)).toEqual([UID_ORG1, UID_CORP2]);
+      expect(tier2!.edges.map((e) => e.edge_id)).toEqual([edgeId]);
 
       const searchRows = await preloadSearchIndex('R9');
       expect(searchRows).not.toBeNull();
-      expect(searchRows!.map((r) => r.node_id)).toEqual(['org:1', 'corp:2']);
+      expect(searchRows!.map((r) => r.node_id)).toEqual([UID_ORG1, UID_CORP2]);
     } finally {
       vi.unstubAllGlobals();
     }

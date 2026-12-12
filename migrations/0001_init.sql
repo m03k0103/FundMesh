@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
     house TEXT NOT NULL DEFAULT '',
     source_pdf_name TEXT NOT NULL DEFAULT '',
     source_pdf_url TEXT NOT NULL DEFAULT '',
+    report_uid INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (fiscal_year, node_id)
 ) WITHOUT ROWID;
 
@@ -52,10 +53,12 @@ CREATE TABLE IF NOT EXISTS graph_edges (
     category TEXT NOT NULL DEFAULT '',
     source_pdf_name TEXT NOT NULL DEFAULT '',
     source_pdf_url TEXT NOT NULL DEFAULT '',
+    report_uid INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (fiscal_year, edge_id)
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_nodes_fy_lod ON graph_nodes(fiscal_year, lod_tier, total_volume DESC);
+CREATE INDEX IF NOT EXISTS idx_nodes_report_uid ON graph_nodes(report_uid);
 
 CREATE INDEX IF NOT EXISTS idx_edges_fy_lod ON graph_edges(fiscal_year, lod_tier, amount DESC);
 CREATE INDEX IF NOT EXISTS idx_edges_fy_src ON graph_edges(fiscal_year, source_id);
