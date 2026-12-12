@@ -3,6 +3,7 @@ import {
   appendAll,
   fetchStaticGraphTier,
   filterSearchRows,
+  mergeNeighborEdges,
   preloadSearchIndex,
   unpackCompactGraph,
   unpackSearchIndex,
@@ -232,5 +233,47 @@ describe('staticSnapshot helpers', () => {
     expect(target).toHaveLength(200_000);
     expect(target[0]).toBe(0);
     expect(target[199_999]).toBe(199_999);
+  });
+
+  it('falls back to loaded graph edges when API edges are empty and deduplicates with API precedence', () => {
+    const mkEdge = (
+      edge_id: string,
+      source_id: string,
+      target_id: string,
+      amount: number,
+      edge_type: 'income' | 'expense' | 'affiliation' = 'income'
+    ) => ({
+      fiscal_year: 'R7',
+      edge_id,
+      source_id,
+      target_id,
+      edge_type,
+      amount,
+      tx_count: 1,
+      lod_tier: 2,
+      category: '',
+      source_pdf_name: '',
+      source_pdf_url: '',
+      report_uid: 100,
+    });
+
+    const loaded = [
+      mkEdge('e_shared', UID_CORP1, UID_ORG1, 500_000),
+      mkEdge('e_loaded_only', UID_ORG1, UID_CORP2, 300_000, 'expense'),
+      mkEdge('e_other_in', `${UID_ORG1}#other_in`, UID_ORG1, 999_000),
+      mkEdge('e_other_out', UID_ORG1, `${UID_ORG1}#other_out`, 888_000, 'expense'),
+    ];
+    const apiUpdated = [
+      mkEdge('e_shared', UID_CORP1, UID_ORG1, 750_000),
+      mkEdge('e_api_only', UID_INDIV4, UID_ORG1, 120_000),
+    ];
+
+    // Fallback when D1 returns empty (e.g. 404 or partial remote seed)
+    expect(mergeNeighborEdges([], loaded).map((e) => e.edge_id)).toEqual(['e_shared', 'e_loaded_only']);
+
+    // Deduplicate preferring API edge while preserving loaded-only edges and excluding synthetic #other_*
+    const merged = mergeNeighborEdges(apiUpdated, loaded);
+    expect(merged.map((e) => e.edge_id)).toEqual(['e_shared', 'e_api_only', 'e_loaded_only']);
+    expect(merged[0].amount).toBe(750_000);
   });
 });
