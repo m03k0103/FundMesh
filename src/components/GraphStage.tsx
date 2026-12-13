@@ -191,6 +191,11 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         const raw = data.raw as GraphEdgeRow | undefined;
         const res = { ...data };
 
+        if (!f.showEdges) {
+          res.hidden = true;
+          return res;
+        }
+
         if (raw) {
           if (!f.showAffiliations && raw.edge_type === 'affiliation') {
             res.hidden = true;

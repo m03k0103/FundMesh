@@ -254,6 +254,20 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <span>個人</span>
         </label>
 
+        <label
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none"
+          style={{ borderColor: 'var(--border-color)' }}
+          title="エッジ（資金フロー線）の表示／非表示を切り替えます"
+        >
+          <input
+            id="filter-show-edges"
+            type="checkbox"
+            checked={filters.showEdges}
+            onChange={(e) => onChangeFilters({ showEdges: e.target.checked })}
+          />
+          <span>エッジ</span>
+        </label>
+
         <span
           id="viewport-lod-badge"
           className="px-2.5 py-1.5 rounded-lg border text-[11px] font-medium select-none"

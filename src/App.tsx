@@ -29,6 +29,7 @@ const INITIAL_FILTERS: FilterState = {
   party: 'all',
   minAmount: 0,
   showIndividuals: true,
+  showEdges: true,
   showAffiliations: true,
   flowFilter: 'all',
   expenseCategoryFilter: 'all',

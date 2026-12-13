@@ -137,6 +137,7 @@ export interface FilterState {
   party: string;
   minAmount: number;
   showIndividuals: boolean;
+  showEdges: boolean;
   showAffiliations: boolean;
   flowFilter: 'all' | 'income' | 'expense';
   expenseCategoryFilter: ExpenseCategoryFilter;
