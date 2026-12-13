@@ -84,6 +84,17 @@ export class GraphSourceManager {
     return keys;
   }
 
+  private runSilenced<T>(fn: () => T): T {
+    const g = this.graph as unknown as { emit: (...args: unknown[]) => boolean };
+    const origEmit = g.emit;
+    g.emit = () => false;
+    try {
+      return fn();
+    } finally {
+      g.emit = origEmit;
+    }
+  }
+
   mountSource(
     sourceKey: string,
     nodes: readonly GraphNodeRow[],
@@ -91,131 +102,137 @@ export class GraphSourceManager {
     theme: ThemeMode,
     updateExistingNodes = false
   ): boolean {
-    let changed = false;
-    let sNodes = this.sourceNodes.get(sourceKey);
-    if (!sNodes) {
-      sNodes = new Set<string>();
-      this.sourceNodes.set(sourceKey, sNodes);
-    }
-    let sEdges = this.sourceEdges.get(sourceKey);
-    if (!sEdges) {
-      sEdges = new Set<string>();
-      this.sourceEdges.set(sourceKey, sEdges);
-    }
+    return this.runSilenced(() => {
+      let changed = false;
+      let sNodes = this.sourceNodes.get(sourceKey);
+      if (!sNodes) {
+        sNodes = new Set<string>();
+        this.sourceNodes.set(sourceKey, sNodes);
+      }
+      let sEdges = this.sourceEdges.get(sourceKey);
+      if (!sEdges) {
+        sEdges = new Set<string>();
+        this.sourceEdges.set(sourceKey, sEdges);
+      }
 
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (!n || n.node_type === 'other_income' || n.node_type === 'other_expense') continue;
-      if (!sNodes.has(n.node_id)) {
-        sNodes.add(n.node_id);
-        let refs = this.nodeRefs.get(n.node_id);
-        if (!refs) {
-          refs = new Set<string>();
-          this.nodeRefs.set(n.node_id, refs);
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (!n || n.node_type === 'other_income' || n.node_type === 'other_expense') continue;
+        if (!sNodes.has(n.node_id)) {
+          sNodes.add(n.node_id);
+          let refs = this.nodeRefs.get(n.node_id);
+          if (!refs) {
+            refs = new Set<string>();
+            this.nodeRefs.set(n.node_id, refs);
+          }
+          refs.add(sourceKey);
         }
-        refs.add(sourceKey);
-      }
 
-      if (!this.graph.hasNode(n.node_id)) {
-        this.graph.addNode(n.node_id, {
-          label: n.label,
-          x: n.x,
-          y: n.y,
-          size: n.size,
-          color: n.color,
-          raw: n,
-        });
-        changed = true;
-      } else if (updateExistingNodes) {
-        this.graph.setNodeAttribute(n.node_id, 'label', n.label);
-        this.graph.setNodeAttribute(n.node_id, 'size', n.size);
-        this.graph.setNodeAttribute(n.node_id, 'color', n.color);
-        this.graph.setNodeAttribute(n.node_id, 'raw', n);
-        changed = true;
-      }
-    }
-
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i];
-      if (!e || !e.edge_id) continue;
-      if (e.source_id.endsWith('#other_in') || e.target_id.endsWith('#other_out')) continue;
-      if (!this.graph.hasNode(e.source_id) || !this.graph.hasNode(e.target_id)) continue;
-
-      if (!sEdges.has(e.edge_id)) {
-        sEdges.add(e.edge_id);
-        let refs = this.edgeRefs.get(e.edge_id);
-        if (!refs) {
-          refs = new Set<string>();
-          this.edgeRefs.set(e.edge_id, refs);
+        if (!this.graph.hasNode(n.node_id)) {
+          this.graph.addNode(n.node_id, {
+            label: n.label,
+            x: n.x,
+            y: n.y,
+            size: n.size,
+            color: n.color,
+            raw: n,
+          });
+          changed = true;
+        } else if (updateExistingNodes) {
+          this.graph.setNodeAttribute(n.node_id, 'label', n.label);
+          this.graph.setNodeAttribute(n.node_id, 'size', n.size);
+          this.graph.setNodeAttribute(n.node_id, 'color', n.color);
+          this.graph.setNodeAttribute(n.node_id, 'raw', n);
+          changed = true;
         }
-        refs.add(sourceKey);
       }
 
-      if (!this.graph.hasEdge(e.edge_id)) {
-        this.graph.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {
-          size: getEdgeSize(e.amount, e.edge_type),
-          color: getEdgeColor(e.edge_type, theme),
-          type: 'line',
-          raw: e,
-        });
-        changed = true;
-      }
-    }
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (!e || !e.edge_id) continue;
+        if (e.source_id.endsWith('#other_in') || e.target_id.endsWith('#other_out')) continue;
+        if (!this.graph.hasNode(e.source_id) || !this.graph.hasNode(e.target_id)) continue;
 
-    this.mountedSources.add(sourceKey);
-    return changed;
+        if (!sEdges.has(e.edge_id)) {
+          sEdges.add(e.edge_id);
+          let refs = this.edgeRefs.get(e.edge_id);
+          if (!refs) {
+            refs = new Set<string>();
+            this.edgeRefs.set(e.edge_id, refs);
+          }
+          refs.add(sourceKey);
+        }
+
+        if (!this.graph.hasEdge(e.edge_id)) {
+          this.graph.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {
+            size: getEdgeSize(e.amount, e.edge_type),
+            color: getEdgeColor(e.edge_type, theme),
+            type: 'line',
+            raw: e,
+          });
+          changed = true;
+        }
+      }
+
+      this.mountedSources.add(sourceKey);
+      return changed;
+    });
   }
 
   unmountSource(sourceKey: string): boolean {
     if (!this.mountedSources.has(sourceKey)) return false;
-    this.mountedSources.delete(sourceKey);
-    let changed = false;
+    return this.runSilenced(() => {
+      this.mountedSources.delete(sourceKey);
+      let changed = false;
 
-    const sEdges = this.sourceEdges.get(sourceKey);
-    if (sEdges) {
-      for (const eid of sEdges) {
-        const refs = this.edgeRefs.get(eid);
-        if (refs) {
-          refs.delete(sourceKey);
-          if (refs.size === 0) {
-            this.edgeRefs.delete(eid);
-            if (this.graph.hasEdge(eid)) {
-              this.graph.dropEdge(eid);
-              changed = true;
+      const sEdges = this.sourceEdges.get(sourceKey);
+      if (sEdges) {
+        for (const eid of sEdges) {
+          const refs = this.edgeRefs.get(eid);
+          if (refs) {
+            refs.delete(sourceKey);
+            if (refs.size === 0) {
+              this.edgeRefs.delete(eid);
+              if (this.graph.hasEdge(eid)) {
+                this.graph.dropEdge(eid);
+                changed = true;
+              }
             }
           }
         }
+        this.sourceEdges.delete(sourceKey);
       }
-      this.sourceEdges.delete(sourceKey);
-    }
 
-    const sNodes = this.sourceNodes.get(sourceKey);
-    if (sNodes) {
-      for (const nid of sNodes) {
-        const refs = this.nodeRefs.get(nid);
-        if (refs) {
-          refs.delete(sourceKey);
-          if (refs.size === 0) {
-            this.nodeRefs.delete(nid);
-            if (this.graph.hasNode(nid)) {
-              this.graph.dropNode(nid);
-              changed = true;
+      const sNodes = this.sourceNodes.get(sourceKey);
+      if (sNodes) {
+        for (const nid of sNodes) {
+          const refs = this.nodeRefs.get(nid);
+          if (refs) {
+            refs.delete(sourceKey);
+            if (refs.size === 0) {
+              this.nodeRefs.delete(nid);
+              if (this.graph.hasNode(nid)) {
+                this.graph.dropNode(nid);
+                changed = true;
+              }
             }
           }
         }
+        this.sourceNodes.delete(sourceKey);
       }
-      this.sourceNodes.delete(sourceKey);
-    }
 
-    return changed;
+      return changed;
+    });
   }
 
   clear(): void {
-    this.graph.clear();
-    this.nodeRefs.clear();
-    this.edgeRefs.clear();
-    this.sourceNodes.clear();
-    this.sourceEdges.clear();
-    this.mountedSources.clear();
+    this.runSilenced(() => {
+      this.graph.clear();
+      this.nodeRefs.clear();
+      this.edgeRefs.clear();
+      this.sourceNodes.clear();
+      this.sourceEdges.clear();
+      this.mountedSources.clear();
+    });
   }
 }

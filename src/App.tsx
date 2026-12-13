@@ -182,8 +182,12 @@ export const App: React.FC = () => {
       for (const t of toFetch) inflightTilesRef.current.add(`tile:${t.key}`);
       const CONCURRENCY = 3;
       let cursor = 0;
-      let mountedCount = 0;
       let hadError = false;
+      const fetched: Array<{
+        sKey: string;
+        nodes: Awaited<ReturnType<typeof fetchSpatialTile>>['nodes'];
+        edges: Awaited<ReturnType<typeof fetchSpatialTile>>['edges'];
+      }> = [];
       const worker = async () => {
         while (cursor < toFetch.length) {
           const tile = toFetch[cursor++];
@@ -192,9 +196,7 @@ export const App: React.FC = () => {
           try {
             const data = await fetchSpatialTile(filters.fiscalYear, tile, controller.signal);
             if (controller.signal.aborted) return;
-            mgr.mountSource(sKey, data.nodes, data.edges, theme);
-            mountedCount += 1;
-            await new Promise<void>((r) => window.setTimeout(r, 0));
+            fetched.push({ sKey, nodes: data.nodes, edges: data.edges });
           } catch (err) {
             if (!controller.signal.aborted) {
               hadError = true;
@@ -209,7 +211,10 @@ export const App: React.FC = () => {
         Array.from({ length: Math.min(CONCURRENCY, toFetch.length) }, () => worker())
       ).then(() => {
         if (controller.signal.aborted) return;
-        if (!hadError && mountedCount > 0) {
+        for (const item of fetched) {
+          mgr.mountSource(item.sKey, item.nodes, item.edges, theme);
+        }
+        if (!hadError && fetched.length > 0) {
           setLoadError(null);
         }
         const activeNow = mgr.getActiveTileKeys();
@@ -375,7 +380,7 @@ export const App: React.FC = () => {
       />
 
       {/* Bottom-left Legend & Policy Notice */}
-      <div className="fixed bottom-5 left-5 z-20 glass-panel rounded-xl px-3.5 py-2.5 text-[11px] shadow-lg flex flex-col gap-1.5 max-w-[78vw]">
+      <div className="fixed bottom-5 left-5 z-20 glass-panel rounded-xl px-3.5 py-2.5 text-[11px] shadow-lg flex flex-col gap-1.5 max-w-[78vw] pointer-events-none select-none">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
