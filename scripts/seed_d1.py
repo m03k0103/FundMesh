@@ -233,9 +233,18 @@ def _run_fast_local_sqlite(
                 print(f'  [LOCAL][FAST] {idx}/{total} ({pct:.1f}%) ({time.time() - t0:.1f}s)')
         conn.execute('ANALYZE')
         conn.commit()
+        page_cnt = int((conn.execute('PRAGMA page_count').fetchone() or [0])[0] or 0)
+        free_cnt = int((conn.execute('PRAGMA freelist_count').fetchone() or [0])[0] or 0)
+        if page_cnt > 0 and free_cnt * 10 > page_cnt:
+            conn.execute('VACUUM')
         conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     finally:
         conn.close()
+    try:
+        size_mb = os.path.getsize(sqlite_path) / (1024 * 1024)
+        print(f'  [LOCAL][FAST] SQLite 最適化完了: {size_mb:.2f} MiB ({os.path.basename(sqlite_path)})')
+    except OSError:
+        pass
 
 
 def _compute_manifest_hash(manifest_path: str) -> str:

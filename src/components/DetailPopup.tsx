@@ -314,10 +314,13 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
         </div>
       )}
 
-      {isLoadingNeighbors ? (
+      {isLoadingNeighbors && neighborEdges.length === 0 ? (
         <div className="text-xs opacity-70 py-3 text-center">近傍の資金フローを取得中...</div>
       ) : (
         <div className="space-y-3 text-xs">
+          {isLoadingNeighbors && (
+            <div className="text-[11px] opacity-70 text-right">詳細フローを同期中...</div>
+          )}
           {/* Incoming list */}
           <div>
             <div className="font-bold text-[11px] mb-1.5 flex items-center justify-between" style={{ color: 'var(--income-color)' }}>
