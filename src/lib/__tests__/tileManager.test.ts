@@ -149,4 +149,36 @@ describe('GraphSourceManager and selectIntersectingTiles', () => {
     );
     expect(picked.map((t) => t.key)).toEqual(['1:1_0', '1:0_0']);
   });
+
+  it('silences per-node/edge graph events during mountSource/unmountSource and restores emit', () => {
+    const g = new MultiDirectedGraph();
+    const mgr = new GraphSourceManager(g);
+    let eventCount = 0;
+    g.on('nodeAdded', () => {
+      eventCount += 1;
+    });
+    g.on('nodeDropped', () => {
+      eventCount += 1;
+    });
+    g.on('edgeAdded', () => {
+      eventCount += 1;
+    });
+
+    const n1 = makeNode('D000000000010', 0, 0, 'organization');
+    const n2 = makeNode('U000000000011', 100, 0, 'corp');
+    const e1 = makeEdge('e10', 'U000000000011', 'D000000000010');
+
+    mgr.mountSource('tile:1:0_0', [n1, n2], [e1], 'dark');
+    expect(g.order).toBe(2);
+    expect(g.size).toBe(1);
+    expect(eventCount).toBe(0);
+
+    mgr.unmountSource('tile:1:0_0');
+    expect(g.order).toBe(0);
+    expect(eventCount).toBe(0);
+
+    // Confirm graph.emit was restored after runSilenced
+    g.addNode('direct', { label: 'direct', x: 0, y: 0, size: 5, color: '#fff' });
+    expect(eventCount).toBe(1);
+  });
 });

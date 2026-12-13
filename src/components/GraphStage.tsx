@@ -44,8 +44,19 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     neighbors: new Set(),
   });
   const prevGraphRevisionRef = useRef<number>(-1);
+  const fullRefreshRafRef = useRef<number | null>(null);
   const onViewportRef = useRef(onViewportChange);
   onViewportRef.current = onViewportChange;
+
+  const scheduleAtomicFullRefresh = () => {
+    if (fullRefreshRafRef.current !== null) return;
+    fullRefreshRafRef.current = window.requestAnimationFrame(() => {
+      fullRefreshRafRef.current = null;
+      if (sigmaRef.current) {
+        sigmaRef.current.refresh();
+      }
+    });
+  };
 
   const stateRef = useRef({
     theme,
@@ -79,7 +90,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       hideLabelsOnMove: true,
       zIndex: false,
       itemSizesReference: 'positions',
-      zoomToSizeRatioFunction: (ratio: number) => ratio,
+      zoomToSizeRatioFunction: (ratio: number) => Math.max(ratio, 0.04),
       labelRenderedSizeThreshold: 4,
       labelDensity: 0.14,
       labelGridCellSize: 90,
@@ -211,12 +222,12 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           res.color = getEdgeColor(raw.edge_type, t);
         }
 
-        const baseWidth = ((res.size as number) || 0.5) * 10;
+        const baseWidth = Math.min(((res.size as number) || 0.5) * 10, 12);
         res.size = baseWidth;
 
         const focusId = selId || hoverNodeRef.current;
         if (selEdge && edge === selEdge) {
-          res.size = Math.max(baseWidth * 1.8, 16);
+          res.size = Math.min(Math.max(baseWidth * 1.8, 12), 20);
           if (raw && raw.edge_type !== 'affiliation') {
             res.type = 'arrow';
           }
@@ -226,9 +237,9 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           const src = raw ? raw.source_id : graph.source(edge);
           const tgt = raw ? raw.target_id : graph.target(edge);
           if (src === focusId || tgt === focusId) {
-            res.size = Math.max(baseWidth * 1.4, 12);
+            res.size = Math.min(Math.max(baseWidth * 1.4, 8), 18);
             res.zIndex = 2;
-            if (raw && raw.edge_type !== 'affiliation') {
+            if (selId && raw && raw.edge_type !== 'affiliation') {
               res.type = 'arrow';
             }
           } else {
@@ -241,6 +252,28 @@ export const GraphStage: React.FC<GraphStageProps> = ({
 
     sigmaRef.current = renderer;
 
+    let hoverTimer: number | undefined;
+    const applyHoverRefresh = (targetHover: string | null) => {
+      const validHover = targetHover && graph.hasNode(targetHover) ? targetHover : null;
+      if (hoverNodeRef.current && !graph.hasNode(hoverNodeRef.current)) {
+        hoverNodeRef.current = null;
+      }
+      syncFocusCache(validHover);
+      if (fullRefreshRafRef.current !== null) {
+        scheduleAtomicFullRefresh();
+        return;
+      }
+      try {
+        renderer.refresh({
+          partialGraph: { nodes: graph.nodes(), edges: graph.edges() },
+          skipIndexation: true,
+          schedule: true,
+        });
+      } catch {
+        scheduleAtomicFullRefresh();
+      }
+    };
+
     renderer.on('enterNode', ({ node }) => {
       const prevHover = hoverNodeRef.current;
       hoverNodeRef.current = node;
@@ -249,10 +282,13 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       if (selId) {
         // Selected highlight is locked: only refresh the 1-2 hovered nodes
         const changed = prevHover && prevHover !== node ? [prevHover, node] : [node];
-        renderer.refresh({ partialGraph: { nodes: changed }, skipIndexation: true });
+        renderer.refresh({ partialGraph: { nodes: changed }, skipIndexation: true, schedule: true });
       } else {
-        syncFocusCache(node);
-        renderer.refresh({ skipIndexation: true });
+        if (hoverTimer !== undefined) window.clearTimeout(hoverTimer);
+        hoverTimer = window.setTimeout(() => {
+          hoverTimer = undefined;
+          applyHoverRefresh(hoverNodeRef.current);
+        }, 45);
       }
     });
     renderer.on('leaveNode', () => {
@@ -262,18 +298,29 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       const selId = stateRef.current.selectedNodeId;
       if (selId) {
         if (prevHover) {
-          renderer.refresh({ partialGraph: { nodes: [prevHover] }, skipIndexation: true });
+          renderer.refresh({ partialGraph: { nodes: [prevHover] }, skipIndexation: true, schedule: true });
         }
       } else {
-        syncFocusCache(null);
-        renderer.refresh({ skipIndexation: true });
+        if (hoverTimer !== undefined) window.clearTimeout(hoverTimer);
+        hoverTimer = window.setTimeout(() => {
+          hoverTimer = undefined;
+          applyHoverRefresh(hoverNodeRef.current);
+        }, 45);
       }
     });
     renderer.on('clickNode', ({ node }) => {
+      if (hoverTimer !== undefined) {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = undefined;
+      }
       onSelectEdge(null);
       onSelectNode(node);
     });
     renderer.on('clickStage', () => {
+      if (hoverTimer !== undefined) {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = undefined;
+      }
       onSelectNode(null);
       onSelectEdge(null);
     });
@@ -305,7 +352,12 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     window.setTimeout(emitViewport, 60);
 
     return () => {
+      if (hoverTimer !== undefined) window.clearTimeout(hoverTimer);
       if (vpTimer !== undefined) window.clearTimeout(vpTimer);
+      if (fullRefreshRafRef.current !== null) {
+        window.cancelAnimationFrame(fullRefreshRafRef.current);
+        fullRefreshRafRef.current = null;
+      }
       camera.off('updated', onCamUpdated);
       renderer.kill();
       sigmaRef.current = null;
@@ -324,7 +376,9 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     } else {
       renderer.setCustomBBox(null);
     }
-    renderer.refresh({ skipIndexation: true });
+    if (graph.order > 0) {
+      scheduleAtomicFullRefresh();
+    }
     const el = containerRef.current;
     const cb = onViewportRef.current;
     if (el && cb) {
@@ -347,15 +401,30 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     const isGraphUpdated = prevGraphRevisionRef.current !== graphRevision;
     prevGraphRevisionRef.current = graphRevision;
 
-    const focusId = selectedNodeId || hoverNodeRef.current;
     if (isGraphUpdated) {
       focusCacheRef.current = { id: null, neighbors: new Set() };
+      if (hoverNodeRef.current && !graph.hasNode(hoverNodeRef.current)) {
+        hoverNodeRef.current = null;
+      }
     }
+    const focusId = selectedNodeId || hoverNodeRef.current;
     syncFocusCache(focusId);
 
     renderer.setSetting('labelColor', { color: theme === 'dark' ? '#f8fafc' : '#0f172a' });
     renderer.setSetting('zIndex', Boolean(selectedNodeId));
-    renderer.refresh(isGraphUpdated ? undefined : { skipIndexation: true });
+    if (isGraphUpdated) {
+      scheduleAtomicFullRefresh();
+    } else if (fullRefreshRafRef.current === null) {
+      try {
+        renderer.refresh({
+          partialGraph: { nodes: graph.nodes(), edges: graph.edges() },
+          skipIndexation: true,
+          schedule: true,
+        });
+      } catch {
+        scheduleAtomicFullRefresh();
+      }
+    }
   }, [theme, filters, selectedNodeId, selectedEdgeId, graphRevision]);
 
   // Smooth camera focus when user selects a search hit or clicks "フォーカス"
