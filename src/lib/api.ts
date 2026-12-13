@@ -166,10 +166,35 @@ export function clearTileCache(): void {
   tileMemoryCache.clear();
 }
 
-export async function searchNodes(year: string, q: string, limit = 20): Promise<GraphNodeRow[]> {
+const MAX_NEIGHBOR_CACHE = 200;
+const neighborMemoryCache = new Map<string, NodeNeighborsResponse>();
+
+function neighborCacheKey(year: string, nodeId: string): string {
+  return `${year}::${nodeId}`;
+}
+
+export function getCachedNodeNeighbors(year: string, nodeId: string): NodeNeighborsResponse | null {
+  const key = neighborCacheKey(year, nodeId);
+  const cached = neighborMemoryCache.get(key);
+  if (!cached) return null;
+  neighborMemoryCache.delete(key);
+  neighborMemoryCache.set(key, cached);
+  return cached;
+}
+
+export function clearNeighborCache(): void {
+  neighborMemoryCache.clear();
+}
+
+export async function searchNodes(
+  year: string,
+  q: string,
+  limit = 20,
+  signal?: AbortSignal
+): Promise<GraphNodeRow[]> {
   if (!q.trim()) return [];
   const params = new URLSearchParams({ year, q: q.trim(), limit: String(limit) });
-  const res = await fetch(`/api/search?${params.toString()}`);
+  const res = await fetch(`/api/search?${params.toString()}`, signal ? { signal } : undefined);
   if (!res.ok) return [];
   const data = (await res.json()) as { results?: GraphNodeRow[] };
   return data.results || [];
@@ -178,17 +203,31 @@ export async function searchNodes(year: string, q: string, limit = 20): Promise<
 export async function fetchNodeNeighbors(
   year: string,
   nodeId: string,
-  totalVolume?: number
+  totalVolume?: number,
+  signal?: AbortSignal
 ): Promise<NodeNeighborsResponse> {
+  const cached = getCachedNodeNeighbors(year, nodeId);
+  if (cached) return cached;
+
   const params = new URLSearchParams({ year });
   if (typeof totalVolume === 'number' && Number.isFinite(totalVolume)) {
     params.set('vol', String(Math.round(totalVolume)));
   }
-  const res = await fetch(`/api/node/${encodeURIComponent(nodeId)}/neighbors?${params.toString()}`);
+  const res = await fetch(
+    `/api/node/${encodeURIComponent(nodeId)}/neighbors?${params.toString()}`,
+    signal ? { signal } : undefined
+  );
   if (!res.ok) {
     return { node: null, neighbors: [], edges: [] };
   }
-  return res.json();
+  const payload = (await res.json()) as NodeNeighborsResponse;
+  const key = neighborCacheKey(year, nodeId);
+  neighborMemoryCache.set(key, payload);
+  if (neighborMemoryCache.size > MAX_NEIGHBOR_CACHE) {
+    const oldest = neighborMemoryCache.keys().next().value;
+    if (oldest) neighborMemoryCache.delete(oldest);
+  }
+  return payload;
 }
 
 export function isLocalhostClient(): boolean {

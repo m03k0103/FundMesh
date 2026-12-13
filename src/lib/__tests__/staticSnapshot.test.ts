@@ -2,12 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   appendAll,
   checkOrganizationBalance,
+  clearNeighborCache,
   clearTileCache,
+  fetchNodeNeighbors,
   fetchOverviewGraph,
   fetchSpatialTile,
   fetchTileIndex,
+  getCachedNodeNeighbors,
   mergeNeighborEdges,
   partitionDetailEdges,
+  searchNodes,
   unpackCompactGraph,
   type CompactGraphPayload,
 } from '../api';
@@ -409,5 +413,51 @@ describe('staticSnapshot helpers', () => {
     expect(expMismatch.incomeMatches).toBe(true);
     expect(expMismatch.expenseMatches).toBe(false);
     expect(expMismatch.isConsistent).toBe(false);
+  });
+
+  it('caches fetchNodeNeighbors per year+nodeId and forwards AbortSignal on searchNodes', async () => {
+    clearNeighborCache();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/node/')) {
+        return new Response(
+          JSON.stringify({
+            node: null,
+            neighbors: [],
+            edges: [],
+            other_income_amount: 123,
+            other_expense_amount: 456,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const first = await fetchNodeNeighbors('R7', UID_ORG1, 1000);
+      const second = await fetchNodeNeighbors('R7', UID_ORG1, 1000);
+      expect(first.other_income_amount).toBe(123);
+      expect(second.other_expense_amount).toBe(456);
+      expect(getCachedNodeNeighbors('R7', UID_ORG1)?.other_income_amount).toBe(123);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      clearNeighborCache();
+      expect(getCachedNodeNeighbors('R7', UID_ORG1)).toBeNull();
+      await fetchNodeNeighbors('R7', UID_ORG1, 1000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      const ctrl = new AbortController();
+      await searchNodes('R7', '自民', 10, ctrl.signal);
+      const lastCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1] as unknown[];
+      expect((lastCall[1] as { signal?: AbortSignal } | undefined)?.signal).toBe(ctrl.signal);
+    } finally {
+      clearNeighborCache();
+      vi.unstubAllGlobals();
+    }
   });
 });

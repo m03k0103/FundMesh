@@ -11,12 +11,14 @@ import type {
   WorldBounds,
 } from './types/graph';
 import {
+  clearNeighborCache,
   clearTileCache,
   fetchMeta,
   fetchNodeNeighbors,
   fetchOverviewGraph,
   fetchSpatialTile,
   fetchTileIndex,
+  getCachedNodeNeighbors,
   mergeNeighborEdges,
 } from './lib/api';
 import { GraphSourceManager, selectIntersectingTiles } from './lib/tileManager';
@@ -114,6 +116,7 @@ export const App: React.FC = () => {
     tileIndexRef.current = null;
     inflightTilesRef.current.clear();
     clearTileCache();
+    clearNeighborCache();
     setWorldBounds(null);
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
@@ -247,10 +250,6 @@ export const App: React.FC = () => {
       return;
     }
 
-    let cancelled = false;
-    setIsLoadingNeighbors(true);
-    setNeighborOtherAmounts({ income: 0, expense: 0 });
-
     const g = graphRef.current;
     const loadedIncident: GraphEdgeRow[] = [];
     if (g.hasNode(selectedNodeId)) {
@@ -262,9 +261,29 @@ export const App: React.FC = () => {
       ? (g.getNodeAttribute(selectedNodeId, 'raw') as GraphNodeRow | undefined)
       : undefined;
 
-    fetchNodeNeighbors(filters.fiscalYear, selectedNodeId, existingRaw?.total_volume)
+    const cached = getCachedNodeNeighbors(filters.fiscalYear, selectedNodeId);
+    if (cached) {
+      mgr.unmountSource('selected');
+      const nodesToMerge = cached.node ? [cached.node, ...cached.neighbors] : cached.neighbors;
+      mgr.mountSource('selected', nodesToMerge, cached.edges, theme, true);
+      setNeighborEdges(mergeNeighborEdges(cached.edges, loadedIncident));
+      setNeighborOtherAmounts({
+        income: cached.other_income_amount ?? 0,
+        expense: cached.other_expense_amount ?? 0,
+      });
+      setIsLoadingNeighbors(false);
+      syncStats();
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsLoadingNeighbors(true);
+    setNeighborOtherAmounts({ income: 0, expense: 0 });
+    setNeighborEdges(loadedIncident.length > 0 ? mergeNeighborEdges([], loadedIncident) : []);
+
+    fetchNodeNeighbors(filters.fiscalYear, selectedNodeId, existingRaw?.total_volume, controller.signal)
       .then((res) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         mgr.unmountSource('selected');
         const nodesToMerge = res.node ? [res.node, ...res.neighbors] : res.neighbors;
         mgr.mountSource('selected', nodesToMerge, res.edges, theme, true);
@@ -276,16 +295,16 @@ export const App: React.FC = () => {
         syncStats();
       })
       .catch(() => {
-        if (!cancelled && loadedIncident.length > 0) {
+        if (!controller.signal.aborted && loadedIncident.length > 0) {
           setNeighborEdges(mergeNeighborEdges([], loadedIncident));
         }
       })
       .finally(() => {
-        if (!cancelled) setIsLoadingNeighbors(false);
+        if (!controller.signal.aborted) setIsLoadingNeighbors(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedNodeId, filters.fiscalYear, theme, syncStats]);
 

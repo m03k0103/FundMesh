@@ -28,26 +28,34 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onSelectSearchResult,
 }) => {
   const [query, setQuery] = useState('');
+  const [isComposing, setIsComposing] = useState(false);
   const [results, setResults] = useState<GraphNodeRow[]>([]);
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (isComposing) return;
     if (!query.trim()) {
       setResults([]);
       return;
     }
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const hits = await searchNodes(filters.fiscalYear, query, 15);
+        const hits = await searchNodes(filters.fiscalYear, query, 15, controller.signal);
+        if (controller.signal.aborted) return;
         setResults(hits);
         setOpen(true);
-      } catch {
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) return;
         setResults([]);
       }
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [query, filters.fiscalYear]);
+    }, 300);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, isComposing, filters.fiscalYear]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -100,6 +108,11 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={() => setIsComposing(true)}
+            onCompositionEnd={(e) => {
+              setIsComposing(false);
+              setQuery(e.currentTarget.value);
+            }}
             onFocus={() => {
               if (results.length > 0) setOpen(true);
             }}
@@ -152,7 +165,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     <span className="truncate">{node.label}</span>
                   </div>
                   <div className="text-[10px] opacity-70">
-                    {getNodeTypeLabel(node.node_type)}
+                    {getNodeTypeLabel(node.node_type, node.org_category)}
                     {node.party_name && node.node_type !== 'party' ? ` / ${getPartyFormalName(node.party_name)}` : ''}
                     {node.prefecture ? ` / ${formatPrefectureDisplay(node.prefecture)}` : ''}
                   </div>

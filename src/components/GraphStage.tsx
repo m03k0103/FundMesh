@@ -44,19 +44,8 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     neighbors: new Set(),
   });
   const prevGraphRevisionRef = useRef<number>(-1);
-  const fullRefreshRafRef = useRef<number | null>(null);
   const onViewportRef = useRef(onViewportChange);
   onViewportRef.current = onViewportChange;
-
-  const scheduleAtomicFullRefresh = () => {
-    if (fullRefreshRafRef.current !== null) return;
-    fullRefreshRafRef.current = window.requestAnimationFrame(() => {
-      fullRefreshRafRef.current = null;
-      if (sigmaRef.current) {
-        sigmaRef.current.refresh();
-      }
-    });
-  };
 
   const stateRef = useRef({
     theme,
@@ -264,10 +253,6 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         hoverNodeRef.current = null;
       }
       syncFocusCache(validHover);
-      if (fullRefreshRafRef.current !== null) {
-        scheduleAtomicFullRefresh();
-        return;
-      }
       try {
         renderer.refresh({
           partialGraph: { nodes: graph.nodes(), edges: graph.edges() },
@@ -275,7 +260,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           schedule: true,
         });
       } catch {
-        scheduleAtomicFullRefresh();
+        renderer.refresh();
       }
     };
 
@@ -359,10 +344,6 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     return () => {
       if (hoverTimer !== undefined) window.clearTimeout(hoverTimer);
       if (vpTimer !== undefined) window.clearTimeout(vpTimer);
-      if (fullRefreshRafRef.current !== null) {
-        window.cancelAnimationFrame(fullRefreshRafRef.current);
-        fullRefreshRafRef.current = null;
-      }
       camera.off('updated', onCamUpdated);
       renderer.kill();
       sigmaRef.current = null;
@@ -382,7 +363,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       renderer.setCustomBBox(null);
     }
     if (graph.order > 0) {
-      scheduleAtomicFullRefresh();
+      renderer.refresh();
     }
     const el = containerRef.current;
     const cb = onViewportRef.current;
@@ -418,8 +399,8 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     renderer.setSetting('labelColor', { color: theme === 'dark' ? '#f8fafc' : '#0f172a' });
     renderer.setSetting('zIndex', Boolean(selectedNodeId));
     if (isGraphUpdated) {
-      scheduleAtomicFullRefresh();
-    } else if (fullRefreshRafRef.current === null) {
+      renderer.refresh();
+    } else {
       try {
         renderer.refresh({
           partialGraph: { nodes: graph.nodes(), edges: graph.edges() },
@@ -427,7 +408,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           schedule: true,
         });
       } catch {
-        scheduleAtomicFullRefresh();
+        renderer.refresh();
       }
     }
   }, [theme, filters, selectedNodeId, selectedEdgeId, graphRevision]);
