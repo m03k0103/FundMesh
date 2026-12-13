@@ -325,3 +325,39 @@ export function partitionDetailEdges(
 
   return { incoming, outgoing, affiliations };
 }
+
+export interface OrgBalanceCheck {
+  incomeSum: number;
+  expenseSum: number;
+  incomeMatches: boolean;
+  expenseMatches: boolean;
+  isConsistent: boolean;
+}
+
+export function checkOrganizationBalance(
+  selectedNode: GraphNodeRow,
+  incoming: readonly GraphEdgeRow[],
+  outgoing: readonly GraphEdgeRow[],
+  otherIncomeAmount = 0,
+  otherExpenseAmount = 0
+): OrgBalanceCheck {
+  let incomingEdgeTotal = 0;
+  for (let i = 0; i < incoming.length; i++) {
+    incomingEdgeTotal += Number(incoming[i]?.amount || 0);
+  }
+  let outgoingEdgeTotal = 0;
+  for (let i = 0; i < outgoing.length; i++) {
+    outgoingEdgeTotal += Number(outgoing[i]?.amount || 0);
+  }
+  const incomeSum = incomingEdgeTotal + Number(otherIncomeAmount || 0);
+  const expenseSum = outgoingEdgeTotal + Number(otherExpenseAmount || 0);
+  const incomeMatches = Number(selectedNode.total_in || 0) === incomeSum;
+  const expenseMatches = Number(selectedNode.total_out || 0) === expenseSum;
+  return {
+    incomeSum,
+    expenseSum,
+    incomeMatches,
+    expenseMatches,
+    isConsistent: incomeMatches && expenseMatches,
+  };
+}
