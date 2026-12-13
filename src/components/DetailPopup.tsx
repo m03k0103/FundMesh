@@ -1,6 +1,13 @@
-import React from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink } from 'lucide-react';
-import type { GraphEdgeRow, GraphNodeRow } from '../types/graph';
+import React, { useEffect, useState } from 'react';
+import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check } from 'lucide-react';
+import type { FeedbackIssueType, GraphEdgeRow, GraphNodeRow, OcrFeedbackItem } from '../types/graph';
+import {
+  createOcrFeedback,
+  deleteOcrFeedback,
+  fetchNodeFeedback,
+  isLocalhostClient,
+  updateOcrFeedbackStatus,
+} from '../lib/api';
 import { formatPrefectureDisplay, formatYen, getEdgeTypeLabel, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 import { partitionDetailEdges } from '../lib/api';
 
@@ -31,6 +38,32 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   onClose,
   onFocusNode,
 }) => {
+  const isLocalHost = isLocalhostClient();
+  const [feedbackItems, setFeedbackItems] = useState<OcrFeedbackItem[]>([]);
+  const [issueType, setIssueType] = useState<FeedbackIssueType>('amount_error');
+  const [noteInput, setNoteInput] = useState('');
+  const [savingFeedback, setSavingFeedback] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isLocalHost || !selectedNode) {
+      setFeedbackItems([]);
+      setFeedbackError(null);
+      return;
+    }
+    let cancelled = false;
+    fetchNodeFeedback(selectedNode.fiscal_year, selectedNode.node_id, selectedNode.report_uid)
+      .then((items) => {
+        if (!cancelled) setFeedbackItems(items);
+      })
+      .catch(() => {
+        if (!cancelled) setFeedbackItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLocalHost, selectedNode?.fiscal_year, selectedNode?.node_id, selectedNode?.report_uid]);
+
   if (!selectedNode && !selectedEdge) return null;
 
   if (selectedEdge && !selectedNode) {
@@ -329,6 +362,137 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
       {selectedNode.node_type === 'individual' && (
         <div className="mt-3 pt-2 border-t text-[10px] opacity-65" style={{ borderColor: 'var(--border-color)' }}>
           ※ 個人情報保護のため個人の氏名・詳細住所は非公開（都道府県・職業のみ表示）。
+        </div>
+      )}
+
+      {isLocalHost && (
+        <div className="mt-3 pt-3 border-t space-y-2 text-xs" style={{ borderColor: 'var(--border-color)' }}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 font-bold text-[11px] text-amber-400">
+              <Flag className="w-3.5 h-3.5" />
+              <span>目視レビュー記録 (Local DB)</span>
+            </span>
+            <span className="text-[10px] opacity-65">localhost専用</span>
+          </div>
+
+          <form
+            className="space-y-1.5"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!selectedNode || savingFeedback) return;
+              setSavingFeedback(true);
+              setFeedbackError(null);
+              try {
+                const created = await createOcrFeedback({
+                  fiscal_year: selectedNode.fiscal_year || 'R7',
+                  report_uid: selectedNode.report_uid ?? null,
+                  node_id: selectedNode.node_id,
+                  label: selectedNode.label,
+                  node_type: selectedNode.node_type,
+                  issue_type: issueType,
+                  note: noteInput.trim(),
+                  source_pdf_name: selectedNode.source_pdf_name || undefined,
+                  source_pdf_url: selectedNode.source_pdf_url || undefined,
+                });
+                if (created) {
+                  setFeedbackItems((prev) => [created, ...prev]);
+                  setNoteInput('');
+                }
+              } catch (err) {
+                setFeedbackError(err instanceof Error ? err.message : '保存に失敗しました');
+              } finally {
+                setSavingFeedback(false);
+              }
+            }}
+          >
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="不整合種別"
+                value={issueType}
+                onChange={(e) => setIssueType(e.target.value as FeedbackIssueType)}
+                className="px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+              >
+                <option value="amount_error">金額・桁誤り</option>
+                <option value="merge_error">名寄せ誤り</option>
+                <option value="category_error">区分・政党誤り</option>
+                <option value="other">その他</option>
+              </select>
+              <button
+                type="submit"
+                disabled={savingFeedback}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-medium cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {savingFeedback ? '保存中...' : '記録'}
+              </button>
+            </div>
+            <input
+              type="text"
+              aria-label="レビュー指摘メモ"
+              value={noteInput}
+              onChange={(e) => setNoteInput(e.target.value)}
+              placeholder="指摘メモ（例: 総括表の桁落ち・名寄せ不一致）"
+              className="w-full px-2.5 py-1 rounded-lg border text-[11px] outline-none"
+              style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+            />
+          </form>
+
+          {feedbackError && <div className="text-[10px] text-rose-400">{feedbackError}</div>}
+
+          {feedbackItems.length > 0 && (
+            <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+              {feedbackItems.map((fb) => (
+                <div
+                  key={fb.feedback_id}
+                  className="px-2 py-1.5 rounded-lg flex items-start justify-between gap-2 text-[11px]"
+                  style={{ backgroundColor: 'var(--bg-subtle)' }}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">
+                        {fb.issue_type}
+                      </span>
+                      <span className={`text-[10px] ${fb.status === 'resolved' ? 'text-emerald-400' : 'opacity-70'}`}>
+                        {fb.status === 'resolved' ? '解決済' : '未対応'}
+                      </span>
+                    </div>
+                    {fb.note && <div className="mt-0.5 break-words opacity-90">{fb.note}</div>}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      title={fb.status === 'resolved' ? '未対応に戻す' : '解決済にする'}
+                      aria-label="ステータス切替"
+                      onClick={async () => {
+                        const next = fb.status === 'resolved' ? 'open' : 'resolved';
+                        const updated = await updateOcrFeedbackStatus(fb.feedback_id, next);
+                        if (updated) {
+                          setFeedbackItems((prev) =>
+                            prev.map((x) => (x.feedback_id === fb.feedback_id ? updated : x))
+                          );
+                        }
+                      }}
+                      className="p-1 rounded hover:bg-slate-500/20 cursor-pointer"
+                    >
+                      <Check className={`w-3.5 h-3.5 ${fb.status === 'resolved' ? 'text-emerald-400' : 'opacity-60'}`} />
+                    </button>
+                    <button
+                      type="button"
+                      title="削除"
+                      aria-label="レビュー記録を削除"
+                      onClick={async () => {
+                        await deleteOcrFeedback(fb.feedback_id);
+                        setFeedbackItems((prev) => prev.filter((x) => x.feedback_id !== fb.feedback_id));
+                      }}
+                      className="p-1 rounded hover:bg-rose-500/20 text-rose-400 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </aside>

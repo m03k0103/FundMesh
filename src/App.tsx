@@ -1,8 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MultiDirectedGraph } from 'graphology';
-import type { FilterState, GraphEdgeRow, GraphNodeRow, MetaYear, ThemeMode } from './types/graph';
-import { fetchGraphChunk, fetchMeta, fetchNodeNeighbors, fetchStaticGraphTier, mergeNeighborEdges } from './lib/api';
-import { getEdgeColor, getEdgeSize } from './lib/format';
+import type {
+  FilterState,
+  GraphEdgeRow,
+  GraphNodeRow,
+  MetaYear,
+  ThemeMode,
+  TileIndexManifest,
+  ViewportState,
+  WorldBounds,
+} from './types/graph';
+import {
+  clearTileCache,
+  fetchMeta,
+  fetchNodeNeighbors,
+  fetchOverviewGraph,
+  fetchSpatialTile,
+  fetchTileIndex,
+  mergeNeighborEdges,
+} from './lib/api';
+import { GraphSourceManager, selectIntersectingTiles } from './lib/tileManager';
 import { HeaderBar } from './components/HeaderBar';
 import { GraphStage } from './components/GraphStage';
 import { DetailPopup } from './components/DetailPopup';
@@ -31,9 +48,15 @@ export const App: React.FC = () => {
   const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
 
   const graphRef = useRef<MultiDirectedGraph>(new MultiDirectedGraph());
-  const pendingEdgesRef = useRef<GraphEdgeRow[]>([]);
+  const sourceManagerRef = useRef<GraphSourceManager>(new GraphSourceManager(graphRef.current));
+  const tileIndexRef = useRef<TileIndexManifest | null>(null);
+  const inflightTilesRef = useRef<Set<string>>(new Set());
+
+  const [worldBounds, setWorldBounds] = useState<WorldBounds | null>(null);
+  const [viewport, setViewport] = useState<ViewportState | null>(null);
   const [graphRevision, setGraphRevision] = useState(0);
-  const [loadedStats, setLoadedStats] = useState({ nodes: 0, edges: 0, stage: 'Tier 1', isLoading: true });
+  const [activeTileCount, setActiveTileCount] = useState(0);
+  const [loadedStats, setLoadedStats] = useState({ nodes: 0, edges: 0, stage: '全体俯瞰 (Tier 1)', isLoading: true });
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -47,8 +70,19 @@ export const App: React.FC = () => {
     expense: 0,
   });
   const [isLoadingNeighbors, setIsLoadingNeighbors] = useState(false);
-  const [tier3Status, setTier3Status] = useState<'idle' | 'loading' | 'loaded'>('idle');
-  const tier3ControllerRef = useRef<AbortController | null>(null);
+
+  const syncStats = useCallback((stageOverride?: string, isLoadingFlag?: boolean) => {
+    const g = graphRef.current;
+    const tileCount = sourceManagerRef.current.getActiveTileKeys().length;
+    setActiveTileCount(tileCount);
+    setGraphRevision((r) => r + 1);
+    setLoadedStats((prev) => ({
+      nodes: g.order,
+      edges: g.size,
+      stage: stageOverride ?? prev.stage,
+      isLoading: isLoadingFlag ?? prev.isLoading,
+    }));
+  }, []);
 
   // Sync theme attribute on documentElement
   useEffect(() => {
@@ -56,64 +90,7 @@ export const App: React.FC = () => {
     window.localStorage.setItem('fundmesh_theme', theme);
   }, [theme]);
 
-  // Helper: merge nodes & edges into Graphology DirectedGraph safely
-  const mergeIntoGraph = useCallback(
-    (
-      nodes: GraphNodeRow[],
-      edges: GraphEdgeRow[],
-      currentTheme: ThemeMode,
-      updateExistingNodes = false
-    ) => {
-      const g = graphRef.current;
-      let addedNodes = 0;
-      for (const n of nodes) {
-        if (n.node_type === 'other_income' || n.node_type === 'other_expense') continue;
-        if (!g.hasNode(n.node_id)) {
-          g.addNode(n.node_id, {
-            label: n.label,
-            x: n.x,
-            y: n.y,
-            size: n.size,
-            color: n.color,
-            raw: n,
-          });
-          addedNodes += 1;
-        } else if (updateExistingNodes) {
-          g.setNodeAttribute(n.node_id, 'label', n.label);
-          g.setNodeAttribute(n.node_id, 'size', n.size);
-          g.setNodeAttribute(n.node_id, 'color', n.color);
-          g.setNodeAttribute(n.node_id, 'raw', n);
-        }
-      }
-
-      const edgesToTry = addedNodes > 0 ? [...pendingEdgesRef.current, ...edges] : edges;
-      const stillPending: GraphEdgeRow[] = addedNodes > 0 ? [] : pendingEdgesRef.current;
-      for (const e of edgesToTry) {
-        if (e.source_id.endsWith('#other_in') || e.target_id.endsWith('#other_out')) continue;
-        if (g.hasEdge(e.edge_id)) continue;
-        if (g.hasNode(e.source_id) && g.hasNode(e.target_id)) {
-          g.addEdgeWithKey(e.edge_id, e.source_id, e.target_id, {
-            size: getEdgeSize(e.amount, e.edge_type),
-            color: getEdgeColor(e.edge_type, currentTheme),
-            type: 'line',
-            raw: e,
-          });
-        } else {
-          stillPending.push(e);
-        }
-      }
-      pendingEdgesRef.current = stillPending;
-      setGraphRevision((r) => r + 1);
-      setLoadedStats((prev) => ({
-        ...prev,
-        nodes: g.order,
-        edges: g.size,
-      }));
-    },
-    []
-  );
-
-  // Load /api/meta once
+  // Load /data/meta.json (or /api/meta) once
   useEffect(() => {
     fetchMeta()
       .then((meta) => {
@@ -128,155 +105,194 @@ export const App: React.FC = () => {
       });
   }, []);
 
-  // Progressive LOD loader: stop auto-load at Tier 1 -> Tier 2; Tier 3 loads on demand
+  // Load initial Tier 1 overview + spatial tile index on fiscalYear change
   useEffect(() => {
     const controller = new AbortController();
-    tier3ControllerRef.current?.abort();
-    tier3ControllerRef.current = null;
-    setTier3Status('idle');
-
-    const g = graphRef.current;
-    g.clear();
-    pendingEdgesRef.current = [];
+    const mgr = sourceManagerRef.current;
+    mgr.clear();
+    tileIndexRef.current = null;
+    inflightTilesRef.current.clear();
+    clearTileCache();
+    setWorldBounds(null);
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
-    setGraphRevision((r) => r + 1);
     setLoadError(null);
+    setActiveTileCount(0);
+    setGraphRevision((r) => r + 1);
     setLoadedStats({ nodes: 0, edges: 0, stage: '全体俯瞰 (Tier 1)', isLoading: true });
 
-    const runProgressiveLoad = async () => {
-      const tiers: Array<{ lod: 1 | 2; name: string }> = [
-        { lod: 1, name: '全体俯瞰 (Tier 1)' },
-        { lod: 2, name: '中詳細 (Tier 2)' },
-      ];
-      try {
-        for (const t of tiers) {
-          if (controller.signal.aborted) return;
-          setLoadedStats((prev) => ({ ...prev, stage: t.name, isLoading: true }));
-
-          const staticTier = await fetchStaticGraphTier(filters.fiscalYear, t.lod, controller.signal);
-          if (controller.signal.aborted) return;
-          if (staticTier) {
-            mergeIntoGraph(staticTier.nodes, staticTier.edges, theme);
-            await new Promise((r) => window.setTimeout(r, 30));
-            continue;
-          }
-
-          let offset = 0;
-          while (!controller.signal.aborted) {
-            const chunk = await fetchGraphChunk(filters.fiscalYear, t.lod, offset, 3000, controller.signal);
-            if (controller.signal.aborted) return;
-            mergeIntoGraph(chunk.nodes, chunk.edges, theme);
-            if (!chunk.has_more_nodes && !chunk.has_more_edges) break;
-            offset = chunk.next_offset;
-            // Yield a frame so UI stays 60fps responsive during progressive streaming
-            await new Promise((r) => window.setTimeout(r, 30));
-          }
-        }
-        if (!controller.signal.aborted) {
-          setLoadedStats((prev) => ({ ...prev, isLoading: false, stage: 'Tier 1〜2' }));
-        }
-      } catch (err) {
+    Promise.all([
+      fetchOverviewGraph(filters.fiscalYear, controller.signal),
+      fetchTileIndex(filters.fiscalYear, controller.signal),
+    ])
+      .then(([overview, tileIndex]) => {
+        if (controller.signal.aborted) return;
+        tileIndexRef.current = tileIndex;
+        mgr.mountSource('overview', overview.nodes, overview.edges, theme);
+        setWorldBounds(tileIndex.bounds);
+        syncStats('全体俯瞰 (Tier 1)', false);
+      })
+      .catch((err) => {
         if (!controller.signal.aborted) {
           setLoadError(err instanceof Error ? err.message : 'グラフデータの読み込みに失敗しました');
           setLoadedStats((prev) => ({ ...prev, isLoading: false }));
         }
-      }
-    };
+      });
 
-    runProgressiveLoad();
     return () => {
       controller.abort();
-      tier3ControllerRef.current?.abort();
     };
-  }, [filters.fiscalYear, mergeIntoGraph]);
+  }, [filters.fiscalYear, syncStats]);
 
-  const handleLoadTier3 = useCallback(async () => {
-    if (tier3Status !== 'idle') return;
-    const controller = new AbortController();
-    tier3ControllerRef.current = controller;
-    setTier3Status('loading');
-    setLoadedStats((prev) => ({ ...prev, stage: '全詳細 (Tier 3)', isLoading: true }));
-    setLoadError(null);
-
-    try {
-      let offset = 0;
-      while (!controller.signal.aborted) {
-        const chunk = await fetchGraphChunk(filters.fiscalYear, 3, offset, 3000, controller.signal);
-        if (controller.signal.aborted) return;
-        mergeIntoGraph(chunk.nodes, chunk.edges, theme);
-        if (!chunk.has_more_nodes && !chunk.has_more_edges) break;
-        offset = chunk.next_offset;
-        await new Promise((r) => window.setTimeout(r, 30));
-      }
-      if (!controller.signal.aborted) {
-        setTier3Status('loaded');
-        setLoadedStats((prev) => ({ ...prev, isLoading: false, stage: '全詳細 (Tier 1〜3)' }));
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setLoadError(err instanceof Error ? err.message : '全詳細データの読み込みに失敗しました');
-        setTier3Status('idle');
-        setLoadedStats((prev) => ({ ...prev, isLoading: false }));
-      }
-    }
-  }, [filters.fiscalYear, mergeIntoGraph, tier3Status, theme]);
-
-  const collectLoadedIncidentEdges = useCallback((nodeId: string): GraphEdgeRow[] => {
-    const g = graphRef.current;
-    if (!g.hasNode(nodeId)) return [];
-    const result: GraphEdgeRow[] = [];
-    for (const edgeKey of g.edges(nodeId)) {
-      const raw = g.getEdgeAttribute(edgeKey, 'raw') as GraphEdgeRow | undefined;
-      if (raw) result.push(raw);
-    }
-    return result;
-  }, []);
-
-  // Fetch 1-hop neighbors from D1 when a node is selected (merged with already-loaded graph edges)
+  // Dynamic viewport-driven spatial tile load & eviction
   useEffect(() => {
+    const index = tileIndexRef.current;
+    if (!index || !viewport) return;
+
+    const controller = new AbortController();
+    const mgr = sourceManagerRef.current;
+    const wanted = selectIntersectingTiles(index, viewport);
+    const wantedKeys = new Set(wanted.map((t) => `tile:${t.key}`));
+
+    let changed = false;
+    for (const activeKey of mgr.getActiveTileKeys()) {
+      if (!wantedKeys.has(activeKey)) {
+        if (mgr.unmountSource(activeKey)) changed = true;
+      }
+    }
+
+    const toFetch = wanted.filter(
+      (t) => !mgr.hasSource(`tile:${t.key}`) && !inflightTilesRef.current.has(`tile:${t.key}`)
+    );
+
+    const hasZ2 = wanted.some((t) => t.key.startsWith('2:'));
+    const hasZ1 = wanted.some((t) => t.key.startsWith('1:'));
+    const tileTotal = wantedKeys.size;
+    const nextStage = hasZ2
+      ? `詳細タイル (${tileTotal}枚)`
+      : hasZ1
+        ? `中詳細タイル (${tileTotal}枚)`
+        : '全体俯瞰 (Tier 1)';
+
+    if (changed || toFetch.length === 0) {
+      syncStats(nextStage, false);
+    }
+
+    if (toFetch.length > 0) {
+      for (const t of toFetch) inflightTilesRef.current.add(`tile:${t.key}`);
+      const CONCURRENCY = 3;
+      let cursor = 0;
+      let mountedCount = 0;
+      let hadError = false;
+      const worker = async () => {
+        while (cursor < toFetch.length) {
+          const tile = toFetch[cursor++];
+          if (!tile || controller.signal.aborted) break;
+          const sKey = `tile:${tile.key}`;
+          try {
+            const data = await fetchSpatialTile(filters.fiscalYear, tile, controller.signal);
+            if (controller.signal.aborted) return;
+            mgr.mountSource(sKey, data.nodes, data.edges, theme);
+            mountedCount += 1;
+            await new Promise<void>((r) => window.setTimeout(r, 0));
+          } catch (err) {
+            if (!controller.signal.aborted) {
+              hadError = true;
+              setLoadError(err instanceof Error ? err.message : `タイル読込に失敗しました (${tile.key})`);
+            }
+          } finally {
+            inflightTilesRef.current.delete(sKey);
+          }
+        }
+      };
+      Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, toFetch.length) }, () => worker())
+      ).then(() => {
+        if (controller.signal.aborted) return;
+        if (!hadError && mountedCount > 0) {
+          setLoadError(null);
+        }
+        const activeNow = mgr.getActiveTileKeys();
+        const z2Now = activeNow.some((k) => k.startsWith('tile:2:'));
+        const z1Now = activeNow.some((k) => k.startsWith('tile:1:'));
+        const finalStage = z2Now
+          ? `詳細タイル (${activeNow.length}枚)`
+          : z1Now
+            ? `中詳細タイル (${activeNow.length}枚)`
+            : '全体俯瞰 (Tier 1)';
+        syncStats(finalStage, false);
+      });
+    }
+
+    return () => {
+      controller.abort();
+    };
+  }, [viewport, filters.fiscalYear, theme, syncStats]);
+
+  // Fetch 1-hop neighbors from Compact D1 when a node is selected (merge with already-loaded tile edges)
+  useEffect(() => {
+    const mgr = sourceManagerRef.current;
     if (!selectedNodeId) {
+      if (mgr.unmountSource('selected')) {
+        syncStats();
+      }
       setNeighborEdges([]);
       setNeighborOtherAmounts({ income: 0, expense: 0 });
       return;
     }
+
     let cancelled = false;
     setIsLoadingNeighbors(true);
     setNeighborOtherAmounts({ income: 0, expense: 0 });
-    setNeighborEdges(mergeNeighborEdges([], collectLoadedIncidentEdges(selectedNodeId)));
-    fetchNodeNeighbors(filters.fiscalYear, selectedNodeId)
+
+    const g = graphRef.current;
+    const loadedIncident: GraphEdgeRow[] = [];
+    if (g.hasNode(selectedNodeId)) {
+      g.forEachEdge(selectedNodeId, (_edge, attr) => {
+        if (attr?.raw) loadedIncident.push(attr.raw as GraphEdgeRow);
+      });
+    }
+    const existingRaw = g.hasNode(selectedNodeId)
+      ? (g.getNodeAttribute(selectedNodeId, 'raw') as GraphNodeRow | undefined)
+      : undefined;
+
+    fetchNodeNeighbors(filters.fiscalYear, selectedNodeId, existingRaw?.total_volume)
       .then((res) => {
         if (cancelled) return;
+        mgr.unmountSource('selected');
         const nodesToMerge = res.node ? [res.node, ...res.neighbors] : res.neighbors;
-        mergeIntoGraph(nodesToMerge, res.edges, theme, true);
-        setNeighborEdges(mergeNeighborEdges(res.edges, collectLoadedIncidentEdges(selectedNodeId)));
+        mgr.mountSource('selected', nodesToMerge, res.edges, theme, true);
+        setNeighborEdges(mergeNeighborEdges(res.edges, loadedIncident));
         setNeighborOtherAmounts({
           income: res.other_income_amount ?? 0,
           expense: res.other_expense_amount ?? 0,
         });
+        syncStats();
       })
       .catch(() => {
-        if (!cancelled) {
-          setNeighborEdges(mergeNeighborEdges([], collectLoadedIncidentEdges(selectedNodeId)));
+        if (!cancelled && loadedIncident.length > 0) {
+          setNeighborEdges(mergeNeighborEdges([], loadedIncident));
         }
       })
       .finally(() => {
         if (!cancelled) setIsLoadingNeighbors(false);
       });
+
     return () => {
       cancelled = true;
     };
-  }, [selectedNodeId, filters.fiscalYear, mergeIntoGraph, collectLoadedIncidentEdges]);
+  }, [selectedNodeId, filters.fiscalYear, theme, syncStats]);
 
   const handleSelectSearchResult = useCallback(
     (node: GraphNodeRow) => {
-      mergeIntoGraph([node], [], theme);
+      sourceManagerRef.current.mountSource('selected', [node], [], theme, true);
+      syncStats();
       setSelectedEdgeId(null);
       setSelectedNodeId(node.node_id);
       setFocusNodeId(node.node_id);
       setFocusTrigger((t) => t + 1);
     },
-    [mergeIntoGraph, theme]
+    [theme, syncStats]
   );
 
   const handleFocusNode = useCallback((nodeId: string) => {
@@ -310,8 +326,7 @@ export const App: React.FC = () => {
         filters={filters}
         theme={theme}
         loadedStats={loadedStats}
-        tier3Status={tier3Status}
-        onLoadTier3={handleLoadTier3}
+        activeTileCount={activeTileCount}
         onChangeFilters={(patch) => {
           if (patch.fiscalYear && patch.fiscalYear !== filters.fiscalYear) {
             setSelectedNodeId(null);
@@ -334,12 +349,14 @@ export const App: React.FC = () => {
         graphRevision={graphRevision}
         theme={theme}
         filters={filters}
+        worldBounds={worldBounds}
         selectedNodeId={selectedNodeId}
         selectedEdgeId={selectedEdgeId}
         focusNodeId={focusNodeId}
         focusTrigger={focusTrigger}
         onSelectNode={setSelectedNodeId}
         onSelectEdge={setSelectedEdgeId}
+        onViewportChange={setViewport}
       />
 
       <DetailPopup

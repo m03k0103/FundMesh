@@ -4,7 +4,7 @@ import Sigma from 'sigma';
 import type { Settings } from 'sigma/settings';
 import type { NodeDisplayData, PartialButFor } from 'sigma/types';
 import { ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
-import type { FilterState, GraphEdgeRow, GraphNodeRow, ThemeMode } from '../types/graph';
+import type { FilterState, GraphEdgeRow, GraphNodeRow, ThemeMode, ViewportState, WorldBounds } from '../types/graph';
 import { getEdgeColor } from '../lib/format';
 
 interface GraphStageProps {
@@ -12,12 +12,14 @@ interface GraphStageProps {
   graphRevision: number;
   theme: ThemeMode;
   filters: FilterState;
+  worldBounds?: WorldBounds | null;
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
   focusNodeId: string | null;
   focusTrigger: number;
   onSelectNode: (nodeId: string | null) => void;
   onSelectEdge: (edgeId: string | null) => void;
+  onViewportChange?: (vp: ViewportState) => void;
 }
 
 export const GraphStage: React.FC<GraphStageProps> = ({
@@ -25,12 +27,14 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   graphRevision,
   theme,
   filters,
+  worldBounds,
   selectedNodeId,
   selectedEdgeId,
   focusNodeId,
   focusTrigger,
   onSelectNode,
   onSelectEdge,
+  onViewportChange,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const sigmaRef = useRef<Sigma | null>(null);
@@ -40,6 +44,8 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     neighbors: new Set(),
   });
   const prevGraphRevisionRef = useRef<number>(-1);
+  const onViewportRef = useRef(onViewportChange);
+  onViewportRef.current = onViewportChange;
 
   const stateRef = useRef({
     theme,
@@ -272,11 +278,67 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       onSelectEdge(null);
     });
 
+    const emitViewport = () => {
+      const cb = onViewportRef.current;
+      if (!cb) return;
+      const w = Math.max(1, el.clientWidth);
+      const h = Math.max(1, el.clientHeight);
+      const p1 = renderer.viewportToGraph({ x: 0, y: 0 });
+      const p2 = renderer.viewportToGraph({ x: w, y: h });
+      const ratio = renderer.getCamera().getState().ratio;
+      cb({
+        minX: Math.min(p1.x, p2.x),
+        maxX: Math.max(p1.x, p2.x),
+        minY: Math.min(p1.y, p2.y),
+        maxY: Math.max(p1.y, p2.y),
+        ratio,
+      });
+    };
+
+    let vpTimer: number | undefined;
+    const onCamUpdated = () => {
+      if (vpTimer !== undefined) window.clearTimeout(vpTimer);
+      vpTimer = window.setTimeout(emitViewport, 120);
+    };
+    const camera = renderer.getCamera();
+    camera.on('updated', onCamUpdated);
+    window.setTimeout(emitViewport, 60);
+
     return () => {
+      if (vpTimer !== undefined) window.clearTimeout(vpTimer);
+      camera.off('updated', onCamUpdated);
       renderer.kill();
       sigmaRef.current = null;
     };
   }, [graph]);
+
+  // Fix Sigma bounding box to full-year world bounds so tile loading/eviction never shifts camera coordinates
+  useEffect(() => {
+    const renderer = sigmaRef.current;
+    if (!renderer) return;
+    if (worldBounds) {
+      renderer.setCustomBBox({
+        x: [worldBounds.min_x, worldBounds.max_x],
+        y: [worldBounds.min_y, worldBounds.max_y],
+      });
+    } else {
+      renderer.setCustomBBox(null);
+    }
+    renderer.refresh({ skipIndexation: true });
+    const el = containerRef.current;
+    const cb = onViewportRef.current;
+    if (el && cb) {
+      const p1 = renderer.viewportToGraph({ x: 0, y: 0 });
+      const p2 = renderer.viewportToGraph({ x: Math.max(1, el.clientWidth), y: Math.max(1, el.clientHeight) });
+      cb({
+        minX: Math.min(p1.x, p2.x),
+        maxX: Math.max(p1.x, p2.x),
+        minY: Math.min(p1.y, p2.y),
+        maxY: Math.max(p1.y, p2.y),
+        ratio: renderer.getCamera().getState().ratio,
+      });
+    }
+  }, [worldBounds]);
 
   // Update theme label color & refresh on any filter/data/selection update
   useEffect(() => {
@@ -303,7 +365,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     const pos = renderer.getNodeDisplayData(focusNodeId);
     if (pos) {
       renderer.getCamera().animate(
-        { x: pos.x, y: pos.y, ratio: 0.08 },
+        { x: pos.x, y: pos.y, ratio: 0.12 },
         { duration: 500 }
       );
     }

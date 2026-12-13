@@ -1,8 +1,10 @@
--- FundMesh D1 (SQLite) スキーマ
--- 個人情報保護のため個人の詳細住所は一切格納しない
+-- FundMesh D1 (SQLite) スキーマ (Hybrid Spatial Tiles + 1-Day Compact D1)
+-- 注意: ローカル専用の ocr_feedback テーブルは 0002_local_feedback.sql で管理するため、ここでは DROP しない
 
 DROP TABLE IF EXISTS graph_edges;
 DROP TABLE IF EXISTS graph_nodes;
+DROP TABLE IF EXISTS entity_search;
+DROP TABLE IF EXISTS node_bundles;
 DROP TABLE IF EXISTS meta_years;
 
 CREATE TABLE IF NOT EXISTS meta_years (
@@ -16,10 +18,12 @@ CREATE TABLE IF NOT EXISTS meta_years (
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS graph_nodes (
+-- セカンダリインデックス 0 本・金額降順物理整列の検索テーブル (1.0 write / 行)
+CREATE TABLE IF NOT EXISTS entity_search (
     fiscal_year TEXT NOT NULL,
+    neg_volume INTEGER NOT NULL,
     node_id TEXT NOT NULL,
-    node_type TEXT NOT NULL, -- party | politician | organization | corp | individual | other_income | other_expense
+    node_type TEXT NOT NULL,
     label TEXT NOT NULL,
     party_name TEXT NOT NULL DEFAULT '',
     color TEXT NOT NULL DEFAULT '#64748B',
@@ -29,7 +33,7 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
     total_in INTEGER NOT NULL DEFAULT 0,
     total_out INTEGER NOT NULL DEFAULT 0,
     total_volume INTEGER NOT NULL DEFAULT 0,
-    lod_tier INTEGER NOT NULL DEFAULT 3, -- 1=俯瞰(初期表示), 2=中詳細, 3=全詳細(個人・小口)
+    lod_tier INTEGER NOT NULL DEFAULT 3,
     org_category TEXT NOT NULL DEFAULT '',
     prefecture TEXT NOT NULL DEFAULT '',
     occupation TEXT NOT NULL DEFAULT '',
@@ -38,28 +42,14 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
     source_pdf_name TEXT NOT NULL DEFAULT '',
     source_pdf_url TEXT NOT NULL DEFAULT '',
     report_uid INTEGER NOT NULL DEFAULT 0,
+    leaf_bundle_json TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (fiscal_year, neg_volume, node_id)
+) WITHOUT ROWID;
+
+-- セカンダリインデックス 0 本の事前パック 1-hop 近傍 JSON テーブル (1.0 write / 行)
+CREATE TABLE IF NOT EXISTS node_bundles (
+    fiscal_year TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    bundle_json TEXT NOT NULL,
     PRIMARY KEY (fiscal_year, node_id)
 ) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS graph_edges (
-    fiscal_year TEXT NOT NULL,
-    edge_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    edge_type TEXT NOT NULL, -- income | expense | affiliation
-    amount INTEGER NOT NULL DEFAULT 0,
-    tx_count INTEGER NOT NULL DEFAULT 1,
-    lod_tier INTEGER NOT NULL DEFAULT 3,
-    category TEXT NOT NULL DEFAULT '',
-    source_pdf_name TEXT NOT NULL DEFAULT '',
-    source_pdf_url TEXT NOT NULL DEFAULT '',
-    report_uid INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (fiscal_year, edge_id)
-) WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS idx_nodes_fy_lod ON graph_nodes(fiscal_year, lod_tier, total_volume DESC);
-CREATE INDEX IF NOT EXISTS idx_nodes_report_uid ON graph_nodes(report_uid);
-
-CREATE INDEX IF NOT EXISTS idx_edges_fy_lod ON graph_edges(fiscal_year, lod_tier, amount DESC);
-CREATE INDEX IF NOT EXISTS idx_edges_fy_src ON graph_edges(fiscal_year, source_id);
-CREATE INDEX IF NOT EXISTS idx_edges_fy_tgt ON graph_edges(fiscal_year, target_id);

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
-import { preloadSearchIndex, searchNodes } from '../lib/api';
+import { searchNodes } from '../lib/api';
 import { formatPrefectureDisplay, formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 
 interface HeaderBarProps {
@@ -10,8 +10,7 @@ interface HeaderBarProps {
   filters: FilterState;
   theme: ThemeMode;
   loadedStats: { nodes: number; edges: number; stage: string; isLoading: boolean };
-  tier3Status: 'idle' | 'loading' | 'loaded';
-  onLoadTier3: () => void;
+  activeTileCount: number;
   onChangeFilters: (patch: Partial<FilterState>) => void;
   onToggleTheme: () => void;
   onSelectSearchResult: (node: GraphNodeRow) => void;
@@ -23,8 +22,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   filters,
   theme,
   loadedStats,
-  tier3Status,
-  onLoadTier3,
+  activeTileCount,
   onChangeFilters,
   onToggleTheme,
   onSelectSearchResult,
@@ -103,7 +101,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onFocus={() => {
-              void preloadSearchIndex(filters.fiscalYear);
               if (results.length > 0) setOpen(true);
             }}
             placeholder="政党・議員・政治団体・法人を検索..."
@@ -257,24 +254,17 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <span>個人</span>
         </label>
 
-        <button
-          id="load-tier3-btn"
-          type="button"
-          onClick={onLoadTier3}
-          disabled={tier3Status !== 'idle' || loadedStats.isLoading}
-          className="px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed hover:bg-blue-500/15"
-          style={{ borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
-          title="小口・個人ノードを含む全詳細 (Tier 3) を読み込みます"
+        <span
+          id="viewport-lod-badge"
+          className="px-2.5 py-1.5 rounded-lg border text-[11px] font-medium select-none"
+          style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+          title="表示倍率・移動範囲に応じて詳細タイルを自動読込します"
         >
-          {tier3Status === 'loading'
-            ? '詳細読込中...'
-            : tier3Status === 'loaded'
-              ? '全詳細済'
-              : '全詳細読込 (Tier 3)'}
-        </button>
+          {activeTileCount > 0 ? `タイル表示中 (${activeTileCount}枚)` : '拡大で詳細自動読込'}
+        </span>
 
         <a
-          href="https://m03k0103.github.io/Giin/"
+          href="https://giin.sibw.dev/"
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border hover:opacity-80 transition-opacity"

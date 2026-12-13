@@ -10,11 +10,14 @@ import unittest
 from unittest import mock
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 import d1_ledger
 import export_from_giin
+import export_ocr_feedback
 import keys as fm_keys
+import verify_public_assets
 
 
 def _valid_corp(base12: str) -> str:
@@ -390,52 +393,64 @@ class ExportFromGiinTest(unittest.TestCase):
 
             expected_files = {
                 'meta.json',
-                'graph_R7_t1.json',
-                'graph_R7_t2.json',
-                'search_R7_all.json',
+                'overview_R7.json',
+                'tiles_R7_index.json',
                 'manifest.json',
             }
-            self.assertEqual(set(os.listdir(tmpdir)), expected_files)
+            top_json = {fn for fn in os.listdir(tmpdir) if fn.endswith('.json')}
+            self.assertEqual(top_json, expected_files)
 
             with open(os.path.join(tmpdir, 'manifest.json'), 'r', encoding='utf-8') as f:
                 manifest = json.load(f)
             self.assertEqual(manifest['target'], 'public')
             self.assertTrue(manifest['anonymize_individuals'])
+            self.assertEqual(manifest['architecture'], 'hybrid-tiles-compact-d1')
 
             with open(os.path.join(tmpdir, 'meta.json'), 'r', encoding='utf-8') as f:
                 meta_json = json.load(f)
             self.assertEqual(len(meta_json['years']), 1)
             self.assertGreaterEqual(len(meta_json['parties']), 1)
 
-            for fn in ('graph_R7_t1.json', 'graph_R7_t2.json'):
-                with open(os.path.join(tmpdir, fn), 'r', encoding='utf-8') as f:
+            with open(os.path.join(tmpdir, 'overview_R7.json'), 'r', encoding='utf-8') as f:
+                ov_json = json.load(f)
+            self.assertIn('report_uid', ov_json['node_cols'])
+            self.assertIn('report_uid', ov_json['edge_cols'])
+
+            with open(os.path.join(tmpdir, 'tiles_R7_index.json'), 'r', encoding='utf-8') as f:
+                tidx = json.load(f)
+            self.assertEqual(tidx['fiscal_year'], 'R7')
+            self.assertEqual([lv['z'] for lv in tidx['levels']], [1, 2])
+
+            tile_rel_files = [
+                f for lv in tidx['levels'] for t in lv['tiles'] for f in t['files']
+            ]
+            self.assertGreaterEqual(len(tile_rel_files), 1)
+            for rel in ['overview_R7.json', *tile_rel_files]:
+                fp = os.path.join(tmpdir, *rel.split('/'))
+                self.assertTrue(os.path.isfile(fp), f'Missing static asset {rel}')
+                with open(fp, 'r', encoding='utf-8') as f:
                     gjson = json.load(f)
-                self.assertIn('report_uid', gjson['node_cols'])
-                self.assertIn('report_uid', gjson['edge_cols'])
                 nid_idx = gjson['node_cols'].index('node_id')
                 ntype_idx = gjson['node_cols'].index('node_type')
+                lbl_idx = gjson['node_cols'].index('label')
                 src_idx = gjson['edge_cols'].index('source_id')
                 tgt_idx = gjson['edge_cols'].index('target_id')
                 for row in gjson['nodes']:
                     self.assertNotIn(row[ntype_idx], ('other_income', 'other_expense'))
                     self.assertNotIn('#other_', row[nid_idx])
+                    for real_name in ('高橋 一郎', '秘密 太郎', '匿名 花子', '個人 講師'):
+                        self.assertNotEqual(row[lbl_idx], real_name)
                 for row in gjson['edges']:
                     self.assertFalse(row[src_idx].endswith('#other_in'))
                     self.assertFalse(row[tgt_idx].endswith('#other_out'))
 
-            with open(os.path.join(tmpdir, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
-                sjson = json.load(f)
-            label_idx = sjson['cols'].index('label')
-            s_ntype_idx = sjson['cols'].index('node_type')
-            all_labels = [row[label_idx] for row in sjson['rows']]
-            for row in sjson['rows']:
-                self.assertNotIn(row[s_ntype_idx], ('other_income', 'other_expense'))
-            for real_name in ('高橋 一郎', '秘密 太郎', '匿名 花子', '個人 講師'):
-                self.assertNotIn(real_name, all_labels)
+            # verify_public_assets_dir accepts valid anonymized snapshot
+            v_res = verify_public_assets.verify_public_assets_dir(tmpdir)
+            self.assertEqual(v_res['target'], 'public')
 
-    def test_write_static_snapshots_chunks_oversized_graph_and_search_payloads(self):
+    def test_write_static_snapshots_chunks_oversized_tiles_and_overview(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            budget = 950
+            budget = 1100
             export_from_giin.write_static_snapshots(
                 [self.meta],
                 self.nodes,
@@ -446,28 +461,26 @@ class ExportFromGiinTest(unittest.TestCase):
                 max_chunk_bytes=budget,
             )
 
-            expected_t2_nodes = [
+            expected_ov_nodes = [
                 n['node_id']
                 for n in self.nodes
-                if n.get('node_type') not in ('other_income', 'other_expense') and int(n.get('lod_tier') or 3) == 2
+                if n.get('node_type') not in ('other_income', 'other_expense') and int(n.get('lod_tier') or 3) == 1
             ]
-            expected_t2_edges = [
+            expected_ov_edges = [
                 e['edge_id']
                 for e in self.edges
                 if not str(e.get('source_id') or '').endswith('#other_in')
                 and not str(e.get('target_id') or '').endswith('#other_out')
-                and int(e.get('lod_tier') or 3) == 2
+                and int(e.get('lod_tier') or 3) == 1
             ]
-            self.assertGreater(len(expected_t2_nodes), 0)
-
-            with open(os.path.join(tmpdir, 'graph_R7_t2.json'), 'r', encoding='utf-8') as f:
-                t2_manifest = json.load(f)
-            self.assertIn('chunks', t2_manifest)
-            self.assertGreater(len(t2_manifest['chunks']), 1)
+            with open(os.path.join(tmpdir, 'overview_R7.json'), 'r', encoding='utf-8') as f:
+                ov_manifest = json.load(f)
+            self.assertIn('chunks', ov_manifest)
+            self.assertGreater(len(ov_manifest['chunks']), 1)
 
             reconstructed_nodes = []
             reconstructed_edges = []
-            for fn in t2_manifest['chunks']:
+            for fn in ov_manifest['chunks']:
                 chunk_path = os.path.join(tmpdir, fn)
                 self.assertTrue(os.path.exists(chunk_path))
                 self.assertLessEqual(os.path.getsize(chunk_path), budget)
@@ -477,26 +490,17 @@ class ExportFromGiinTest(unittest.TestCase):
                 eid_idx = part['edge_cols'].index('edge_id')
                 reconstructed_nodes.extend(row[nid_idx] for row in part['nodes'])
                 reconstructed_edges.extend(row[eid_idx] for row in part['edges'])
-            self.assertEqual(set(reconstructed_nodes), set(expected_t2_nodes))
-            self.assertEqual(set(reconstructed_edges), set(expected_t2_edges))
+            self.assertEqual(set(reconstructed_nodes), set(expected_ov_nodes))
+            self.assertEqual(set(reconstructed_edges), set(expected_ov_edges))
 
-            expected_search_ids = [
-                n['node_id'] for n in self.nodes if n.get('node_type') not in ('other_income', 'other_expense')
-            ]
-            with open(os.path.join(tmpdir, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
-                s_manifest = json.load(f)
-            self.assertIn('chunks', s_manifest)
-            self.assertGreater(len(s_manifest['chunks']), 1)
-            reconstructed_search_ids = []
-            for fn in s_manifest['chunks']:
-                chunk_path = os.path.join(tmpdir, fn)
-                self.assertTrue(os.path.exists(chunk_path))
-                self.assertLessEqual(os.path.getsize(chunk_path), budget)
-                with open(chunk_path, 'r', encoding='utf-8') as f:
-                    spart = json.load(f)
-                sid_idx = spart['cols'].index('node_id')
-                reconstructed_search_ids.extend(row[sid_idx] for row in spart['rows'])
-            self.assertEqual(set(reconstructed_search_ids), set(expected_search_ids))
+            with open(os.path.join(tmpdir, 'tiles_R7_index.json'), 'r', encoding='utf-8') as f:
+                tidx = json.load(f)
+            for lv in tidx['levels']:
+                for tile in lv['tiles']:
+                    for rel in tile['files']:
+                        fp = os.path.join(tmpdir, *rel.split('/'))
+                        self.assertTrue(os.path.isfile(fp))
+                        self.assertLessEqual(os.path.getsize(fp), budget)
 
     def test_external_donors_do_not_inherit_recipient_party(self):
         self.assertEqual(self.node_map[UID_CORP_FUNDER]['party_name'], '')
@@ -717,14 +721,14 @@ class EntityIdUnificationTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpd:
             export_from_giin.write_static_snapshots([meta], nodes, edges, static_dir=tmpd, target='public', anonymize_individuals=True)
-            with open(os.path.join(tmpd, 'graph_R7_t2.json'), 'r', encoding='utf-8') as f:
-                g2 = json.load(f)
-            nid_idx = g2['node_cols'].index('node_id')
-            self.assertNotIn(oex_id, [row[nid_idx] for row in g2['nodes']])
-            with open(os.path.join(tmpd, 'search_R7_all.json'), 'r', encoding='utf-8') as f:
-                s = json.load(f)
-            lbl_idx = s['cols'].index('label')
-            self.assertNotIn('山田 実名', [row[lbl_idx] for row in s['rows']])
+            with open(os.path.join(tmpd, 'overview_R7.json'), 'r', encoding='utf-8') as f:
+                ov = json.load(f)
+            nid_idx = ov['node_cols'].index('node_id')
+            self.assertNotIn(oex_id, [row[nid_idx] for row in ov['nodes']])
+            verify_public_assets.verify_public_assets_dir(tmpd)
+            search_pub, bundle_pub = export_from_giin.build_compact_d1_records(nodes, edges, target='public')
+            self.assertFalse(any('山田 実名' in r['label'] for r in search_pub))
+            self.assertTrue(any(b['node_id'] == UID_ORG_1 for b in bundle_pub))
 
 
 class KeyContractTest(unittest.TestCase):
@@ -818,16 +822,25 @@ class FailFastGuardsTest(unittest.TestCase):
 
 
 class SeedD1SplitQuotaTest(unittest.TestCase):
-    def test_write_sql_batches_orders_priority_waves_and_sanitizes_local_urls(self):
-        import re
+    def test_write_sql_batches_compact_d1_and_sanitizes_local_urls(self):
         self.assertEqual(export_from_giin._safe_http_url('https://www.soumu.go.jp/a.pdf'), 'https://www.soumu.go.jp/a.pdf')
         self.assertEqual(export_from_giin._safe_http_url(r'D:\dev\Giin\Reports\2025\a.pdf'), '')
 
         conn = _create_entity_unified_db()
         try:
             meta, nodes, edges = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            search_pub, bundle_pub = export_from_giin.build_compact_d1_records(nodes, edges, target='public')
+            self.assertFalse(any(r['node_type'] == 'individual' for r in search_pub))
+            self.assertTrue(any(r['node_type'] == 'organization' for r in search_pub))
+            self.assertTrue(any(b['node_id'] == UID_ORG_1 for b in bundle_pub))
+
+            search_loc, bundle_loc = export_from_giin.build_compact_d1_records(nodes, edges, target='local')
+            self.assertGreaterEqual(len(search_loc), len(search_pub))
+            self.assertTrue(any(r['node_type'] == 'individual' for r in search_loc))
+            self.assertEqual(len(bundle_loc), len(bundle_pub))
+
             with tempfile.TemporaryDirectory() as tmpd:
-                files = export_from_giin.write_sql_batches([meta], nodes, edges, tmpd, batch_size=3)
+                files = export_from_giin.write_sql_batches([meta], search_pub, bundle_pub, tmpd, batch_size=3)
                 names = [os.path.basename(p) for p in files]
                 self.assertTrue(all(fn.startswith('seed_') and len(fn) == len('seed_00001.sql') for fn in names))
                 contents = []
@@ -835,36 +848,29 @@ class SeedD1SplitQuotaTest(unittest.TestCase):
                     with open(p, 'r', encoding='utf-8') as rf:
                         contents.append(rf.read())
                 combined_sql = '\n'.join(contents)
-                self.assertNotIn('DELETE FROM graph_edges;', combined_sql)
                 self.assertIn('INSERT OR REPLACE INTO meta_years', combined_sql)
-                self.assertIn('INSERT OR REPLACE INTO graph_nodes', combined_sql)
-                self.assertIn('INSERT OR REPLACE INTO graph_edges', combined_sql)
-                self.assertEqual(combined_sql.count('INTO graph_nodes'), len(nodes))
-                self.assertEqual(combined_sql.count('INTO graph_edges'), len(edges))
+                self.assertIn('INSERT OR REPLACE INTO node_bundles', combined_sql)
+                self.assertIn('INSERT OR REPLACE INTO entity_search', combined_sql)
+                self.assertEqual(combined_sql.count('INTO node_bundles'), len(bundle_pub))
+                self.assertEqual(combined_sql.count('INTO entity_search'), len(search_pub))
+                for line in combined_sql.splitlines():
+                    if line.strip():
+                        self.assertLess(len(line.encode('utf-8')), 95_000)
 
-                tmp_mvp = os.path.join(tmpd, 'mvp_tight')
-                files_mvp = export_from_giin.write_sql_batches(
-                    [meta], nodes, edges, tmp_mvp, batch_size=2, mvp_write_budget=40
-                )
-                seen_nodes = set()
-                seen_edges_order = []
-                for p in files_mvp:
-                    with open(p, 'r', encoding='utf-8') as rf:
-                        for ln in rf:
-                            m_n = re.search(r"INTO graph_nodes .*? VALUES \('([^']*)', '([^']*)'", ln)
-                            if m_n:
-                                seen_nodes.add((m_n.group(1), m_n.group(2)))
-                            m_e = re.search(
-                                r"INTO graph_edges .*? VALUES \('([^']*)', '([^']*)', '([^']*)', '([^']*)', '([^']*)'",
-                                ln,
-                            )
-                            if m_e:
-                                fy, _eid, src, tgt, _et = m_e.groups()
-                                self.assertIn((fy, src), seen_nodes)
-                                self.assertIn((fy, tgt), seen_nodes)
-                                seen_edges_order.append(ln)
-                self.assertEqual(len(seen_nodes), len(nodes))
-                self.assertEqual(len(seen_edges_order), len(edges))
+                # Apply to real SQLite schema and verify bundle unpacking
+                init_path = os.path.join(_BASE_DIR, 'migrations', '0001_init.sql')
+                test_db = sqlite3.connect(':memory:')
+                with open(init_path, 'r', encoding='utf-8') as sf:
+                    test_db.executescript(sf.read())
+                test_db.executescript(combined_sql)
+                b_raw = test_db.execute(
+                    'SELECT bundle_json FROM node_bundles WHERE fiscal_year = ? AND node_id = ?',
+                    ('R7', UID_ORG_1),
+                ).fetchone()[0]
+                unpacked = json.loads(b_raw)
+                self.assertEqual(len(unpacked), 5)
+                self.assertEqual(unpacked[0][1], UID_ORG_1)
+                test_db.close()
         finally:
             conn.close()
 
@@ -890,8 +896,8 @@ class SeedD1SplitQuotaTest(unittest.TestCase):
             for b in range(1, 5):
                 bf = os.path.join(tmpd, f'seed_{b:05d}.sql')
                 with open(bf, 'w', encoding='utf-8') as f:
-                    for k in range(500):
-                        f.write(f"INSERT OR REPLACE INTO graph_nodes VALUES ('R7', 'n:{b}:{k}');\n")
+                    for k in range(1000):
+                        f.write(f"INSERT OR REPLACE INTO entity_search VALUES ('R7', -{k}, 'n:{b}:{k}');\n")
 
             state_path = os.path.join(tmpd, '.remote_seed_state.json')
             executed = []
@@ -951,15 +957,16 @@ class D1DiffLedgerTest(unittest.TestCase):
         conn = _create_mock_giin_db()
         try:
             meta, nodes, edges = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            search_rows, bundle_rows = export_from_giin.build_compact_d1_records(nodes, edges, target='public')
             with tempfile.TemporaryDirectory() as tmpd:
                 ledger_path = os.path.join(tmpd, 'd1_ledger.sqlite')
-                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta], nodes, edges, target='public')
+                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta], search_rows, bundle_rows, target='public')
 
-                diff_plan = d1_ledger.compute_diff(ledger_path, [meta], nodes, edges)
-                self.assertEqual(diff_plan['summary']['upsert_nodes'], 0)
-                self.assertEqual(diff_plan['summary']['delete_nodes'], 0)
-                self.assertEqual(diff_plan['summary']['upsert_edges'], 0)
-                self.assertEqual(diff_plan['summary']['delete_edges'], 0)
+                diff_plan = d1_ledger.compute_diff(ledger_path, [meta], search_rows, bundle_rows)
+                self.assertEqual(diff_plan['summary']['upsert_search'], 0)
+                self.assertEqual(diff_plan['summary']['delete_search'], 0)
+                self.assertEqual(diff_plan['summary']['upsert_bundles'], 0)
+                self.assertEqual(diff_plan['summary']['delete_bundles'], 0)
                 self.assertEqual(diff_plan['summary']['upsert_metas'], 0)
 
                 diff_dir = os.path.join(tmpd, 'diff_batches')
@@ -991,30 +998,31 @@ class D1DiffLedgerTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_single_row_edit_emits_minimal_diff_and_updates_ledger(self):
+    def test_single_row_edit_emits_minimal_diff_and_deletes_old_neg_volume(self):
         import seed_d1
 
         conn = _create_mock_giin_db()
         try:
             meta1, nodes1, edges1 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            search1, bundle1 = export_from_giin.build_compact_d1_records(nodes1, edges1, target='public')
             with tempfile.TemporaryDirectory() as tmpd:
                 ledger_path = os.path.join(tmpd, 'd1_ledger.sqlite')
-                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta1], nodes1, edges1, target='public')
+                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta1], search1, bundle1, target='public')
 
-                # Modify 1 donor line amount by +1,000,000 yen (still same topology)
                 conn.execute("UPDATE income_lines SET amount = amount + 1000000 WHERE line_uid = '101-07-5'")
                 conn.execute('UPDATE reports SET income_current_year = income_current_year + 1000000 WHERE report_uid = 101')
                 conn.commit()
                 meta2, nodes2, edges2 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+                search2, bundle2 = export_from_giin.build_compact_d1_records(nodes2, edges2, target='public')
 
-                diff_plan = d1_ledger.compute_diff(ledger_path, [meta2], nodes2, edges2)
+                diff_plan = d1_ledger.compute_diff(ledger_path, [meta2], search2, bundle2)
                 summ = diff_plan['summary']
-                self.assertEqual(summ['delete_nodes'], 0)
-                self.assertEqual(summ['delete_edges'], 0)
-                self.assertGreater(summ['upsert_nodes'], 0)
-                self.assertLess(summ['upsert_nodes'], len(nodes2))
-                self.assertGreater(summ['upsert_edges'], 0)
-                self.assertLess(summ['upsert_edges'], len(edges2))
+                # Changing total_volume updates neg_volume PK so delete_search drops stale neg_volume keys
+                self.assertGreater(summ['delete_search'], 0)
+                self.assertEqual(summ['delete_bundles'], 0)
+                self.assertGreater(summ['upsert_search'], 0)
+                self.assertGreater(summ['upsert_bundles'], 0)
+                self.assertLess(summ['upsert_bundles'], len(bundle2))
                 self.assertEqual(summ['upsert_metas'], 1)
 
                 diff_dir = os.path.join(tmpd, 'diff_batches')
@@ -1049,23 +1057,23 @@ class D1DiffLedgerTest(unittest.TestCase):
                 )
                 self.assertEqual(executed, ['seed_00001.sql'])
 
-                # Re-running compute_diff after ledger update must now produce 0 ops
-                diff_after = d1_ledger.compute_diff(ledger_path, [meta2], nodes2, edges2)
-                self.assertEqual(diff_after['summary']['upsert_nodes'], 0)
-                self.assertEqual(diff_after['summary']['upsert_edges'], 0)
+                diff_after = d1_ledger.compute_diff(ledger_path, [meta2], search2, bundle2)
+                self.assertEqual(diff_after['summary']['upsert_search'], 0)
+                self.assertEqual(diff_after['summary']['delete_search'], 0)
+                self.assertEqual(diff_after['summary']['upsert_bundles'], 0)
                 self.assertEqual(diff_after['summary']['upsert_metas'], 0)
         finally:
             conn.close()
 
-    def test_redirect_merge_deletes_old_node_and_reattaches_edges(self):
+    def test_redirect_merge_deletes_old_node_across_search_and_bundles(self):
         conn = _create_mock_giin_db()
         try:
             meta1, nodes1, edges1 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            search1, bundle1 = export_from_giin.build_compact_d1_records(nodes1, edges1, target='public')
             with tempfile.TemporaryDirectory() as tmpd:
                 ledger_path = os.path.join(tmpd, 'd1_ledger.sqlite')
-                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta1], nodes1, edges1, target='public')
+                d1_ledger.write_full_ledger_snapshot(ledger_path, [meta1], search1, bundle1, target='public')
 
-                # Simulate merge: UID_CORP_OSAKA redirects -> UID_CORP_PRINT
                 conn.execute(
                     "INSERT INTO unique_entity_redirects VALUES (?, ?, 'entity_merge', '2026-12-12T00:00:00Z')",
                     (UID_CORP_OSAKA, UID_CORP_PRINT),
@@ -1073,23 +1081,89 @@ class D1DiffLedgerTest(unittest.TestCase):
                 conn.commit()
                 redirects, _ = export_from_giin._load_entity_resolution_maps(conn)
                 meta2, nodes2, edges2 = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+                search2, bundle2 = export_from_giin.build_compact_d1_records(nodes2, edges2, target='public')
 
-                diff_plan = d1_ledger.compute_diff(ledger_path, [meta2], nodes2, edges2, redirects=redirects)
-                del_node_ids = [nid for _fy, nid in diff_plan['delete_node_keys']]
-                self.assertIn(UID_CORP_OSAKA, del_node_ids)
+                diff_plan = d1_ledger.compute_diff(ledger_path, [meta2], search2, bundle2, redirects=redirects)
+                del_search_ids = [nid for _fy, _nv, nid in diff_plan['delete_search_keys']]
+                self.assertIn(UID_CORP_OSAKA, del_search_ids)
                 self.assertGreaterEqual(diff_plan['summary']['redirect_deleted_nodes'], 1)
-                self.assertGreaterEqual(diff_plan['summary']['delete_edges'], 1)
 
                 diff_dir = os.path.join(tmpd, 'diff_batches')
                 files, _ = export_from_giin.write_diff_sql_batches(diff_plan, diff_dir)
                 self.assertEqual(len(files), 1)
                 with open(files[0], 'r', encoding='utf-8') as f:
                     sql_txt = f.read()
-                self.assertIn(f"DELETE FROM graph_edges", sql_txt)
-                self.assertIn(f"DELETE FROM graph_nodes WHERE fiscal_year = 'R7' AND node_id = '{UID_CORP_OSAKA}';", sql_txt)
-                # Ensure deletes appear before node/edge upserts
-                self.assertLess(sql_txt.index('DELETE FROM graph_edges'), sql_txt.index('INSERT OR REPLACE INTO graph_nodes'))
-                self.assertLess(sql_txt.index('DELETE FROM graph_nodes'), sql_txt.index('INSERT OR REPLACE INTO graph_nodes'))
+                self.assertIn(f"DELETE FROM entity_search WHERE fiscal_year = 'R7' AND neg_volume =", sql_txt)
+                self.assertLess(sql_txt.index('DELETE FROM entity_search'), sql_txt.index('INSERT OR REPLACE INTO entity_search'))
+        finally:
+            conn.close()
+
+
+class LocalFeedbackAndSafetyTest(unittest.TestCase):
+    def test_0001_init_preserves_ocr_feedback_and_csv_follows_two_row_null_spec(self):
+        import csv
+        init_sql = open(os.path.join(_BASE_DIR, 'migrations', '0001_init.sql'), encoding='utf-8').read()
+        fb_sql = open(os.path.join(_BASE_DIR, 'migrations', '0002_local_feedback.sql'), encoding='utf-8').read()
+
+        conn = sqlite3.connect(':memory:')
+        try:
+            conn.executescript(init_sql)
+            conn.executescript(fb_sql)
+            conn.execute(
+                'INSERT INTO ocr_feedback (fiscal_year, report_uid, node_id, label, node_type, issue_type, note) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('R7', None, UID_ORG_1, 'テスト政治団体', 'organization', 'amount_error', '桁落ち'),
+            )
+            conn.commit()
+
+            # Re-applying 0001_init.sql + 0002_local_feedback.sql must NOT delete existing feedback records
+            conn.executescript(init_sql)
+            conn.executescript(fb_sql)
+            cnt = conn.execute('SELECT COUNT(*) FROM ocr_feedback').fetchone()[0]
+            self.assertEqual(cnt, 1)
+
+            with tempfile.TemporaryDirectory() as tmpd:
+                jpath = os.path.join(tmpd, 'q.json')
+                cpath = os.path.join(tmpd, 'q.csv')
+                res = export_ocr_feedback.export_feedback_from_conn(conn, jpath, cpath)
+                self.assertEqual(res['count'], 1)
+                with open(cpath, 'r', encoding='utf-8-sig', newline='') as f:
+                    rows = list(csv.reader(f))
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(rows[0][0], 'feedback_id')
+                self.assertEqual(rows[1][0], 'レビュー記録ID')
+                # Nullable SQL NULL columns must be exported as literal 'NULL'
+                self.assertEqual(rows[2][rows[0].index('report_uid')], 'NULL')
+                self.assertEqual(rows[2][rows[0].index('source_pdf_url')], 'NULL')
+        finally:
+            conn.close()
+
+    def test_verify_public_assets_blocks_local_or_un_anonymized_exports(self):
+        conn = _create_entity_unified_db()
+        try:
+            meta, nodes, edges = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=False)
+            with tempfile.TemporaryDirectory() as tmpd:
+                export_from_giin.write_static_snapshots(
+                    [meta],
+                    nodes,
+                    edges,
+                    static_dir=tmpd,
+                    target='local',
+                    anonymize_individuals=False,
+                )
+                with self.assertRaises(ValueError):
+                    verify_public_assets.verify_public_assets_dir(tmpd)
+
+                # Even if manifest claims public, un-anonymized individual labels must be blocked
+                mpath = os.path.join(tmpd, 'manifest.json')
+                with open(mpath, 'r', encoding='utf-8') as f:
+                    m = json.load(f)
+                m['target'] = 'public'
+                m['anonymize_individuals'] = True
+                with open(mpath, 'w', encoding='utf-8') as f:
+                    json.dump(m, f)
+                with self.assertRaises(ValueError):
+                    verify_public_assets.verify_public_assets_dir(tmpd)
         finally:
             conn.close()
 

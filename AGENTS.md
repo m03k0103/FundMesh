@@ -40,11 +40,12 @@
 ## 3. 個人情報保護およびローカル／公開分離規約
 
 1. **ローカル実名 / 公開版全個人匿名化の分離（`CR-FM-01`）**
-   - `npm run sync:giin:local`（`--target local` → `migrations/seed_batches_local/`）はローカル検証用として全個人を実名保持します。
-   - `npm run sync:giin` / `npm run sync:giin:public`（`--target public` → `migrations/seed_batches_public/`）は、100 万円以上寄附する個人および支出先個人（`indiv_exp:*`）を含め**全個人を匿名化**（`個人（<都道府県>・<職業>）` 等）します。
+   - `npm run sync:giin:local`（`--target local` → `migrations/seed_batches_local/` + `public/data/`）はローカル検証用として全個人を実名保持します（`entity_search` へ全可視ノード、`0002_local_feedback.sql` により `ocr_feedback` を非破壊維持）。
+   - `npm run sync:giin` / `npm run sync:giin:public`（`--target public` → `migrations/seed_batches_public/` + `public/data/`）は、100 万円以上寄附する個人および支出先個人を含め**全個人を匿名化**（`個人（<都道府県>・<職業>）` 等）し、本番 D1 は 1 日書込枠（`95,000 rows_written`）以内の Compact D1（`entity_search` + `node_bundles`）へ格納します。
 
-2. **誤投入防止ガードと本番デプロイ制限**
-   - [`scripts/seed_d1.py`](file:///d:/dev/FundMesh/scripts/seed_d1.py) の `--remote` 実行時は `manifest.json` 検証により `anonymize_individuals: true` の公開バッチ以外のリモート投入を遮断します。
+2. **誤投入・誤配信防止ガードと本番デプロイ制限**
+   - [`scripts/seed_d1.py`](file:///d:/dev/FundMesh/scripts/seed_d1.py) の `--remote` 実行時は `manifest.json` 検証により、[`scripts/verify_public_assets.py`](file:///d:/dev/FundMesh/scripts/verify_public_assets.py)（`npm run deploy` に統合）は静的アセット内の `individual` 全行を検証し、未匿名化データのリモート投入・公開配信を遮断します。
+   - ローカル専用の目視レビュー記録（`/api/feedback`・`ocr_feedback`）はホスト名判定（`localhost` / `127.0.0.1`）で本番環境から遮断し、`0001_init.sql` 再適用時も破壊しません。
    - 本番環境（Cloudflare Workers + リモート D1）へのシード投入・デプロイ（`seed_d1.py --remote`, `wrangler deploy`）は、ユーザーの明示的な指示があるまで実行してはなりません。
 
 ---

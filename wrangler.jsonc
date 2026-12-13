@@ -12,6 +12,10 @@
       "custom_domain": true
     }
   ],
+  "dev": {
+    "host": "localhost",
+    "port": 8788
+  },
   "observability": {
     "enabled": true
   },

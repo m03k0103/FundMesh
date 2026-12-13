@@ -1,15 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   appendAll,
-  fetchStaticGraphTier,
-  filterSearchRows,
+  clearTileCache,
+  fetchOverviewGraph,
+  fetchSpatialTile,
+  fetchTileIndex,
   mergeNeighborEdges,
   partitionDetailEdges,
-  preloadSearchIndex,
   unpackCompactGraph,
-  unpackSearchIndex,
   type CompactGraphPayload,
-  type CompactSearchPayload,
 } from '../api';
 
 describe('staticSnapshot helpers', () => {
@@ -119,85 +118,64 @@ describe('staticSnapshot helpers', () => {
     expect(result.edges[0].report_uid).toBe(9001);
   });
 
-  it('unpacks search index and filters 1-2 char Japanese queries preserving volume order and limit', () => {
-    const payload: CompactSearchPayload = {
-      fiscal_year: 'R7',
-      cols: [
-        'node_id',
-        'node_type',
-        'label',
-        'party_name',
-        'color',
-        'x',
-        'y',
-        'size',
-        'total_volume',
-        'lod_tier',
-        'prefecture',
-      ],
-      rows: [
-        [UID_POL1, 'politician', '岸田 文雄', '自民', '#1E40AF', 1, 2, 10, 500_000_000, 1, '広島県'],
-        [UID_ORG2, 'organization', '自由民主党東京都支部', '自民', '#1E40AF', 3, 4, 9, 300_000_000, 1, '東京都'],
-        [UID_CORP3, 'corp', '東京印刷株式会社', '', '#F59E0B', 5, 6, 4, 200_000, 3, '東京都'],
-        [UID_INDIV4, 'individual', '個人（東京都・会社員）', '', '#94A3B8', 7, 8, 3, 50_000, 3, '東京都'],
-      ],
-    };
-
-    const unpacked = unpackSearchIndex(payload);
-    expect(unpacked[0].fiscal_year).toBe('R7');
-    expect(unpacked[0].source_pdf_url).toBe('');
-    expect(unpacked[0].total_in).toBe(0);
-
-    // 2-char kanji query on label
-    expect(filterSearchRows(unpacked, '岸田', 15).map((r) => r.node_id)).toEqual([UID_POL1]);
-
-    // 2-char kanji query matching party_name across multiple rows
-    expect(filterSearchRows(unpacked, '自民', 15).map((r) => r.node_id)).toEqual([UID_POL1, UID_ORG2]);
-
-    // Prefecture match including Tier 3 nodes, respecting limit truncation
-    expect(filterSearchRows(unpacked, '東京', 2).map((r) => r.node_id)).toEqual([UID_ORG2, UID_CORP3]);
-
-    // Empty / whitespace query
-    expect(filterSearchRows(unpacked, '   ', 15)).toEqual([]);
-  });
-
-  it('fetches and merges multi-chunk graph and search manifests seamlessly', async () => {
+  it('fetches chunked overview graph, spatial tile index, and tiles with LRU caching', async () => {
     const edgeId = `R9:${UID_CORP2}>${UID_ORG1}:income:1234abcd`;
     const mockRoutes: Record<string, unknown> = {
-      '/data/graph_R9_t2.json': {
+      '/data/overview_R9.json': {
         fiscal_year: 'R9',
-        lod: 2,
-        chunks: ['graph_R9_t2_p1.json', 'graph_R9_t2_p2.json'],
+        lod: 1,
+        chunks: ['overview_R9_p1.json', 'overview_R9_p2.json'],
       },
-      '/data/graph_R9_t2_p1.json': {
+      '/data/overview_R9_p1.json': {
         fiscal_year: 'R9',
-        lod: 2,
+        lod: 1,
         node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
-        nodes: [['R9', UID_ORG1, 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 100, 50, 150, 2, '政党', '東京都', '', '', '', 'a.pdf', '', 9001]],
+        nodes: [['R9', UID_ORG1, 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 100, 50, 150, 1, '政党', '東京都', '', '', '', 'a.pdf', '', 9001]],
         edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
         edges: [],
       },
-      '/data/graph_R9_t2_p2.json': {
+      '/data/overview_R9_p2.json': {
+        fiscal_year: 'R9',
+        lod: 1,
+        node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
+        nodes: [['R9', UID_CORP2, 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 0, 100, 100, 1, '', '東京都', '', '', '', 'a.pdf', '', 0]],
+        edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
+        edges: [['R9', edgeId, UID_CORP2, UID_ORG1, 'income', 100, 1, 1, '法人寄附', 'a.pdf', '', 9001]],
+      },
+      '/data/tiles_R9_index.json': {
+        fiscal_year: 'R9',
+        bounds: { min_x: -100, max_x: 100, min_y: -100, max_y: 100 },
+        levels: [
+          {
+            z: 1,
+            lod: 2,
+            cols: 4,
+            rows: 4,
+            max_ratio: 0.55,
+            tiles: [
+              {
+                key: '1:0_0',
+                tx: 0,
+                ty: 0,
+                min_x: -100,
+                max_x: -50,
+                min_y: -100,
+                max_y: -50,
+                files: ['tiles/R9/1/0_0.json'],
+                node_count: 1,
+                edge_count: 0,
+              },
+            ],
+          },
+        ],
+      },
+      '/data/tiles/R9/1/0_0.json': {
         fiscal_year: 'R9',
         lod: 2,
         node_cols: ['fiscal_year', 'node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_in', 'total_out', 'total_volume', 'lod_tier', 'org_category', 'prefecture', 'occupation', 'diet_member_id', 'house', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
-        nodes: [['R9', UID_CORP2, 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 0, 100, 100, 2, '', '東京都', '', '', '', 'a.pdf', '', 0]],
+        nodes: [['R9', UID_INDIV4, 'individual', '個人（東京都・会社員）', '', '#94A3B8', -75, -75, 4, 0, 50, 50, 2, '', '東京都', '', '', '', 'a.pdf', '', 0]],
         edge_cols: ['fiscal_year', 'edge_id', 'source_id', 'target_id', 'edge_type', 'amount', 'tx_count', 'lod_tier', 'category', 'source_pdf_name', 'source_pdf_url', 'report_uid'],
-        edges: [['R9', edgeId, UID_CORP2, UID_ORG1, 'income', 100, 1, 2, '法人寄附', 'a.pdf', '', 9001]],
-      },
-      '/data/search_R9_all.json': {
-        fiscal_year: 'R9',
-        chunks: ['search_R9_all_p1.json', 'search_R9_all_p2.json'],
-      },
-      '/data/search_R9_all_p1.json': {
-        fiscal_year: 'R9',
-        cols: ['node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_volume', 'lod_tier', 'prefecture'],
-        rows: [[UID_ORG1, 'organization', '甲団体', '自民', '#1E40AF', 1, 2, 8, 150, 2, '東京都']],
-      },
-      '/data/search_R9_all_p2.json': {
-        fiscal_year: 'R9',
-        cols: ['node_id', 'node_type', 'label', 'party_name', 'color', 'x', 'y', 'size', 'total_volume', 'lod_tier', 'prefecture'],
-        rows: [[UID_CORP2, 'corp', '乙株式会社', '', '#F59E0B', 3, 4, 5, 100, 2, '東京都']],
+        edges: [],
       },
     };
 
@@ -213,16 +191,24 @@ describe('staticSnapshot helpers', () => {
       });
     });
     vi.stubGlobal('fetch', fetchSpy);
+    clearTileCache();
     try {
-      const tier2 = await fetchStaticGraphTier('R9', 2);
-      expect(tier2).not.toBeNull();
-      expect(tier2!.nodes.map((n) => n.node_id)).toEqual([UID_ORG1, UID_CORP2]);
-      expect(tier2!.edges.map((e) => e.edge_id)).toEqual([edgeId]);
+      const overview = await fetchOverviewGraph('R9');
+      expect(overview.nodes.map((n) => n.node_id)).toEqual([UID_ORG1, UID_CORP2]);
+      expect(overview.edges.map((e) => e.edge_id)).toEqual([edgeId]);
 
-      const searchRows = await preloadSearchIndex('R9');
-      expect(searchRows).not.toBeNull();
-      expect(searchRows!.map((r) => r.node_id)).toEqual([UID_ORG1, UID_CORP2]);
+      const idx = await fetchTileIndex('R9');
+      expect(idx.levels[0].tiles).toHaveLength(1);
+
+      const tileSpec = idx.levels[0].tiles[0];
+      const t1 = await fetchSpatialTile('R9', tileSpec);
+      expect(t1.nodes.map((n) => n.node_id)).toEqual([UID_INDIV4]);
+      const callsBeforeCache = fetchSpy.mock.calls.length;
+      const t1Cached = await fetchSpatialTile('R9', tileSpec);
+      expect(t1Cached.nodes).toHaveLength(1);
+      expect(fetchSpy.mock.calls.length).toBe(callsBeforeCache);
     } finally {
+      clearTileCache();
       vi.unstubAllGlobals();
     }
   });

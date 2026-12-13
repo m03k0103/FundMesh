@@ -13,6 +13,7 @@ migrations/seed_batches_public/
 migrations/seed_batches_public_diff/
 migrations/d1_ledger*.sqlite*
 public/data/
+data/ocr_feedback_queue.*
 __pycache__/
 *.pyc
 .server_pid

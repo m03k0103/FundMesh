@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""D1 差分投入用のハッシュ台帳 (migrations/d1_ledger.sqlite) 管理モジュール。"""
+"""Compact D1 差分投入用のハッシュ台帳 (migrations/d1_ledger.sqlite) 管理モジュール。"""
 
 import hashlib
 import json
@@ -13,55 +13,6 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_PUBLIC_LEDGER = os.path.join(BASE_DIR, 'migrations', 'd1_ledger.sqlite')
 DEFAULT_LOCAL_LEDGER = os.path.join(BASE_DIR, 'migrations', 'd1_ledger_local.sqlite')
 
-META_HASH_COLS = (
-    'fiscal_year',
-    'label',
-    'org_count',
-    'node_count',
-    'edge_count',
-    'total_income',
-    'total_expense',
-)
-
-NODE_HASH_COLS = (
-    'fiscal_year',
-    'node_id',
-    'node_type',
-    'label',
-    'party_name',
-    'color',
-    'x',
-    'y',
-    'size',
-    'total_in',
-    'total_out',
-    'total_volume',
-    'lod_tier',
-    'org_category',
-    'prefecture',
-    'occupation',
-    'diet_member_id',
-    'house',
-    'source_pdf_name',
-    'source_pdf_url',
-    'report_uid',
-)
-
-EDGE_HASH_COLS = (
-    'fiscal_year',
-    'edge_id',
-    'source_id',
-    'target_id',
-    'edge_type',
-    'amount',
-    'tx_count',
-    'lod_tier',
-    'category',
-    'source_pdf_name',
-    'source_pdf_url',
-    'report_uid',
-)
-
 LEDGER_DDL = """
 CREATE TABLE IF NOT EXISTS ledger_meta (
     key TEXT PRIMARY KEY,
@@ -71,17 +22,18 @@ CREATE TABLE IF NOT EXISTS ledger_years (
     fiscal_year TEXT PRIMARY KEY,
     row_hash TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS ledger_nodes (
+CREATE TABLE IF NOT EXISTS ledger_search (
+    fiscal_year TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    neg_volume INTEGER NOT NULL,
+    row_hash TEXT NOT NULL,
+    PRIMARY KEY (fiscal_year, node_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ledger_bundles (
     fiscal_year TEXT NOT NULL,
     node_id TEXT NOT NULL,
     row_hash TEXT NOT NULL,
     PRIMARY KEY (fiscal_year, node_id)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS ledger_edges (
-    fiscal_year TEXT NOT NULL,
-    edge_id TEXT NOT NULL,
-    row_hash TEXT NOT NULL,
-    PRIMARY KEY (fiscal_year, edge_id)
 ) WITHOUT ROWID;
 """
 
@@ -111,9 +63,10 @@ def hash_meta_row(row: Dict[str, Any]) -> str:
     ])
 
 
-def hash_node_row(row: Dict[str, Any]) -> str:
+def hash_search_row(row: Dict[str, Any]) -> str:
     return _canonical_hash([
         str(row.get('fiscal_year') or ''),
+        int(row.get('neg_volume') or 0),
         str(row.get('node_id') or ''),
         str(row.get('node_type') or ''),
         str(row.get('label') or ''),
@@ -134,35 +87,27 @@ def hash_node_row(row: Dict[str, Any]) -> str:
         str(row.get('source_pdf_name') or ''),
         str(row.get('source_pdf_url') or ''),
         int(row.get('report_uid') or 0),
+        str(row.get('leaf_bundle_json') or ''),
     ])
 
 
-def hash_edge_row(row: Dict[str, Any]) -> str:
+def hash_bundle_row(row: Dict[str, Any]) -> str:
     return _canonical_hash([
         str(row.get('fiscal_year') or ''),
-        str(row.get('edge_id') or ''),
-        str(row.get('source_id') or ''),
-        str(row.get('target_id') or ''),
-        str(row.get('edge_type') or ''),
-        int(row.get('amount') or 0),
-        int(row.get('tx_count') or 1),
-        int(row.get('lod_tier') or 3),
-        str(row.get('category') or ''),
-        str(row.get('source_pdf_name') or ''),
-        str(row.get('source_pdf_url') or ''),
-        int(row.get('report_uid') or 0),
+        str(row.get('node_id') or ''),
+        str(row.get('bundle_json') or ''),
     ])
 
 
 def write_full_ledger_snapshot(
     out_path: str,
     metas: List[Dict[str, Any]],
-    all_nodes: List[Dict[str, Any]],
-    all_edges: List[Dict[str, Any]],
+    search_rows: List[Dict[str, Any]],
+    bundle_rows: List[Dict[str, Any]],
     *,
     target: str,
 ) -> str:
-    """現在出力全体のハッシュ台帳スナップショットをアトミックに保存する。"""
+    """現在出力全体の Compact D1 ハッシュ台帳スナップショットをアトミックに保存する。"""
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp_path = f'{out_path}.tmp'
     if os.path.exists(tmp_path):
@@ -180,8 +125,8 @@ def write_full_ledger_snapshot(
                 [
                     ('target', str(target)),
                     ('updated_at', now_iso),
-                    ('node_count', str(len(all_nodes))),
-                    ('edge_count', str(len(all_edges))),
+                    ('search_count', str(len(search_rows))),
+                    ('bundle_count', str(len(bundle_rows))),
                 ],
             )
             conn.executemany(
@@ -189,12 +134,18 @@ def write_full_ledger_snapshot(
                 [(str(m['fiscal_year']), hash_meta_row(m)) for m in metas],
             )
             conn.executemany(
-                'INSERT OR REPLACE INTO ledger_nodes (fiscal_year, node_id, row_hash) VALUES (?, ?, ?)',
-                [(str(n['fiscal_year']), str(n['node_id']), hash_node_row(n)) for n in all_nodes],
+                'INSERT OR REPLACE INTO ledger_search (fiscal_year, node_id, neg_volume, row_hash) VALUES (?, ?, ?, ?)',
+                [
+                    (str(r['fiscal_year']), str(r['node_id']), int(r['neg_volume']), hash_search_row(r))
+                    for r in search_rows
+                ],
             )
             conn.executemany(
-                'INSERT OR REPLACE INTO ledger_edges (fiscal_year, edge_id, row_hash) VALUES (?, ?, ?)',
-                [(str(e['fiscal_year']), str(e['edge_id']), hash_edge_row(e)) for e in all_edges],
+                'INSERT OR REPLACE INTO ledger_bundles (fiscal_year, node_id, row_hash) VALUES (?, ?, ?)',
+                [
+                    (str(b['fiscal_year']), str(b['node_id']), hash_bundle_row(b))
+                    for b in bundle_rows
+                ],
             )
     finally:
         conn.close()
@@ -215,16 +166,16 @@ def install_ledger_snapshot(src_path: str, dst_path: str) -> str:
 def compute_diff(
     ledger_path: str,
     metas: List[Dict[str, Any]],
-    all_nodes: List[Dict[str, Any]],
-    all_edges: List[Dict[str, Any]],
+    search_rows: List[Dict[str, Any]],
+    bundle_rows: List[Dict[str, Any]],
     *,
     redirects: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """既存 D1 ハッシュ台帳と現在グラフを比較し、UPSERT / DELETE 差分計画を返す。"""
+    """既存 Compact D1 ハッシュ台帳と現在出力を比較し、UPSERT / DELETE 差分計画を返す。"""
     if not ledger_path or not os.path.exists(ledger_path):
         raise FileNotFoundError(
             f'[FAIL-FAST] D1 hash ledger not found: {ledger_path}. '
-            'Run a full seed (sync:giin + d1:seed:remote --reset) before using --diff.'
+            'Run a full seed (sync:giin + d1:seed:remote:reset) before using --diff.'
         )
 
     conn = sqlite3.connect(f'file:{ledger_path}?mode=ro', uri=True)
@@ -232,20 +183,22 @@ def compute_diff(
         init_check = {
             r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        for req in ('ledger_years', 'ledger_nodes', 'ledger_edges'):
+        for req in ('ledger_years', 'ledger_search', 'ledger_bundles'):
             if req not in init_check:
-                raise RuntimeError(f'[FAIL-FAST] Corrupted D1 ledger (missing {req}): {ledger_path}')
+                raise RuntimeError(
+                    f'[FAIL-FAST] Incompatible or corrupted Compact D1 ledger (missing {req}): {ledger_path}'
+                )
 
         old_years: Dict[str, str] = {
             str(r[0]): str(r[1]) for r in conn.execute('SELECT fiscal_year, row_hash FROM ledger_years').fetchall()
         }
-        old_nodes: Dict[Tuple[str, str], str] = {
-            (str(r[0]), str(r[1])): str(r[2])
-            for r in conn.execute('SELECT fiscal_year, node_id, row_hash FROM ledger_nodes').fetchall()
+        old_search: Dict[Tuple[str, str], Tuple[int, str]] = {
+            (str(r[0]), str(r[1])): (int(r[2]), str(r[3]))
+            for r in conn.execute('SELECT fiscal_year, node_id, neg_volume, row_hash FROM ledger_search').fetchall()
         }
-        old_edges: Dict[Tuple[str, str], str] = {
+        old_bundles: Dict[Tuple[str, str], str] = {
             (str(r[0]), str(r[1])): str(r[2])
-            for r in conn.execute('SELECT fiscal_year, edge_id, row_hash FROM ledger_edges').fetchall()
+            for r in conn.execute('SELECT fiscal_year, node_id, row_hash FROM ledger_bundles').fetchall()
         }
     finally:
         conn.close()
@@ -260,50 +213,65 @@ def compute_diff(
             upsert_metas.append((m, h))
     delete_years = sorted(fy for fy in old_years if fy not in cur_year_hashes)
 
-    cur_node_hashes: Dict[Tuple[str, str], str] = {}
-    upsert_nodes: List[Tuple[Dict[str, Any], str]] = []
-    for n in sorted(all_nodes, key=lambda x: (str(x['fiscal_year']), str(x['node_id']))):
-        nk = (str(n['fiscal_year']), str(n['node_id']))
-        h = hash_node_row(n)
-        cur_node_hashes[nk] = h
-        if old_nodes.get(nk) != h:
-            upsert_nodes.append((n, h))
+    cur_search_keys: set[Tuple[str, str]] = set()
+    delete_search_keys: List[Tuple[str, int, str]] = []  # (fiscal_year, old_neg_volume, node_id)
+    upsert_search: List[Tuple[Dict[str, Any], str]] = []
+
+    for r in sorted(search_rows, key=lambda x: (str(x['fiscal_year']), int(x['neg_volume']), str(x['node_id']))):
+        nk = (str(r['fiscal_year']), str(r['node_id']))
+        cur_search_keys.add(nk)
+        new_neg = int(r['neg_volume'])
+        h = hash_search_row(r)
+        prev = old_search.get(nk)
+        if prev is None:
+            upsert_search.append((r, h))
+        else:
+            old_neg, old_h = prev
+            if old_neg != new_neg:
+                # entity_search PK is (fiscal_year, neg_volume, node_id): delete old PK before inserting new neg_volume
+                delete_search_keys.append((nk[0], old_neg, nk[1]))
+                upsert_search.append((r, h))
+            elif old_h != h:
+                upsert_search.append((r, h))
 
     redir_map = redirects or {}
     redirect_deleted_nodes = 0
-    delete_node_keys: List[Tuple[str, str]] = []
-    for nk in sorted(old_nodes):
-        if nk not in cur_node_hashes:
-            delete_node_keys.append(nk)
-            base_nid = nk[1].split('#', 1)[0]
-            if base_nid in redir_map:
+    for nk in sorted(old_search):
+        if nk not in cur_search_keys:
+            old_neg, _ = old_search[nk]
+            delete_search_keys.append((nk[0], old_neg, nk[1]))
+            if nk[1] in redir_map:
                 redirect_deleted_nodes += 1
 
-    cur_edge_hashes: Dict[Tuple[str, str], str] = {}
-    upsert_edges: List[Tuple[Dict[str, Any], str]] = []
-    for e in sorted(all_edges, key=lambda x: (str(x['fiscal_year']), str(x['edge_id']))):
-        ek = (str(e['fiscal_year']), str(e['edge_id']))
-        h = hash_edge_row(e)
-        cur_edge_hashes[ek] = h
-        if old_edges.get(ek) != h:
-            upsert_edges.append((e, h))
-    delete_edge_keys = sorted(ek for ek in old_edges if ek not in cur_edge_hashes)
+    cur_bundle_keys: set[Tuple[str, str]] = set()
+    upsert_bundles: List[Tuple[Dict[str, Any], str]] = []
+    for b in sorted(bundle_rows, key=lambda x: (str(x['fiscal_year']), str(x['node_id']))):
+        bk = (str(b['fiscal_year']), str(b['node_id']))
+        cur_bundle_keys.add(bk)
+        h = hash_bundle_row(b)
+        if old_bundles.get(bk) != h:
+            upsert_bundles.append((b, h))
+
+    delete_bundle_keys: List[Tuple[str, str]] = []
+    for bk in sorted(old_bundles):
+        if bk not in cur_bundle_keys:
+            delete_bundle_keys.append(bk)
 
     return {
         'upsert_metas': upsert_metas,
         'delete_years': delete_years,
-        'upsert_nodes': upsert_nodes,
-        'delete_node_keys': delete_node_keys,
-        'upsert_edges': upsert_edges,
-        'delete_edge_keys': delete_edge_keys,
+        'upsert_search': upsert_search,
+        'delete_search_keys': delete_search_keys,
+        'upsert_bundles': upsert_bundles,
+        'delete_bundle_keys': delete_bundle_keys,
         'summary': {
             'upsert_metas': len(upsert_metas),
             'delete_years': len(delete_years),
-            'upsert_nodes': len(upsert_nodes),
-            'delete_nodes': len(delete_node_keys),
+            'upsert_search': len(upsert_search),
+            'delete_search': len(delete_search_keys),
             'redirect_deleted_nodes': redirect_deleted_nodes,
-            'upsert_edges': len(upsert_edges),
-            'delete_edges': len(delete_edge_keys),
+            'upsert_bundles': len(upsert_bundles),
+            'delete_bundles': len(delete_bundle_keys),
         },
     }
 
@@ -318,29 +286,29 @@ def apply_batch_delta(ledger_path: str, delta: Dict[str, Any]) -> None:
     try:
         init_ledger(conn)
         with conn:
-            del_edges = delta.get('delete_edges') or []
-            if del_edges:
+            del_bundles = delta.get('delete_bundles') or []
+            if del_bundles:
                 conn.executemany(
-                    'DELETE FROM ledger_edges WHERE fiscal_year = ? AND edge_id = ?',
-                    [(str(fy), str(eid)) for fy, eid in del_edges],
+                    'DELETE FROM ledger_bundles WHERE fiscal_year = ? AND node_id = ?',
+                    [(str(fy), str(nid)) for fy, nid in del_bundles],
                 )
-            del_nodes = delta.get('delete_nodes') or []
-            if del_nodes:
+            del_search = delta.get('delete_search') or []
+            if del_search:
                 conn.executemany(
-                    'DELETE FROM ledger_nodes WHERE fiscal_year = ? AND node_id = ?',
-                    [(str(fy), str(nid)) for fy, nid in del_nodes],
+                    'DELETE FROM ledger_search WHERE fiscal_year = ? AND node_id = ? AND neg_volume = ?',
+                    [(str(fy), str(nid), int(neg_vol)) for fy, neg_vol, nid in del_search],
                 )
-            up_nodes = delta.get('upsert_nodes') or []
-            if up_nodes:
+            up_bundles = delta.get('upsert_bundles') or []
+            if up_bundles:
                 conn.executemany(
-                    'INSERT OR REPLACE INTO ledger_nodes (fiscal_year, node_id, row_hash) VALUES (?, ?, ?)',
-                    [(str(fy), str(nid), str(h)) for fy, nid, h in up_nodes],
+                    'INSERT OR REPLACE INTO ledger_bundles (fiscal_year, node_id, row_hash) VALUES (?, ?, ?)',
+                    [(str(fy), str(nid), str(h)) for fy, nid, h in up_bundles],
                 )
-            up_edges = delta.get('upsert_edges') or []
-            if up_edges:
+            up_search = delta.get('upsert_search') or []
+            if up_search:
                 conn.executemany(
-                    'INSERT OR REPLACE INTO ledger_edges (fiscal_year, edge_id, row_hash) VALUES (?, ?, ?)',
-                    [(str(fy), str(eid), str(h)) for fy, eid, h in up_edges],
+                    'INSERT OR REPLACE INTO ledger_search (fiscal_year, node_id, neg_volume, row_hash) VALUES (?, ?, ?, ?)',
+                    [(str(fy), str(nid), int(neg_vol), str(h)) for fy, neg_vol, nid, h in up_search],
                 )
             del_years = delta.get('delete_years') or []
             if del_years:

@@ -1,11 +1,14 @@
 import type {
-  GraphChunkResponse,
+  FeedbackIssueType,
+  FeedbackStatus,
   GraphEdgeRow,
   GraphNodeRow,
   MetaYear,
   NodeNeighborsResponse,
+  OcrFeedbackItem,
+  SpatialTileSpec,
+  TileIndexManifest,
 } from '../types/graph';
-import { formatPrefectureDisplay } from './format';
 
 export interface MetaResponse {
   years: MetaYear[];
@@ -27,22 +30,7 @@ export interface ChunkedGraphManifest {
   chunks: string[];
 }
 
-export interface CompactSearchPayload {
-  fiscal_year: string;
-  cols: string[];
-  rows: unknown[][];
-}
-
-export interface ChunkedSearchManifest {
-  fiscal_year: string;
-  chunks: string[];
-}
-
-function mapCompactRows<T>(
-  cols: string[],
-  rows: unknown[][],
-  defaults?: Partial<T>
-): T[] {
+function mapCompactRows<T>(cols: string[], rows: unknown[][], defaults?: Partial<T>): T[] {
   const result: T[] = new Array(rows.length);
   const colLen = cols.length;
   for (let i = 0; i < rows.length; i++) {
@@ -54,6 +42,12 @@ function mapCompactRows<T>(
     result[i] = obj as T;
   }
   return result;
+}
+
+export function appendAll<T>(target: T[], items: readonly T[]): void {
+  for (let i = 0; i < items.length; i++) {
+    target.push(items[i]);
+  }
 }
 
 export function unpackCompactGraph(payload: CompactGraphPayload): {
@@ -70,56 +64,12 @@ export function unpackCompactGraph(payload: CompactGraphPayload): {
   };
 }
 
-export function unpackSearchIndex(payload: CompactSearchPayload): GraphNodeRow[] {
-  return mapCompactRows<GraphNodeRow>(payload.cols, payload.rows, {
-    fiscal_year: payload.fiscal_year,
-    total_in: 0,
-    total_out: 0,
-    org_category: '',
-    occupation: '',
-    diet_member_id: '',
-    house: '',
-    source_pdf_name: '',
-    source_pdf_url: '',
-  });
-}
-
-export function filterSearchRows(
-  rows: GraphNodeRow[],
-  q: string,
-  limit = 20
-): GraphNodeRow[] {
-  const trimmed = q.trim();
-  if (!trimmed || limit <= 0) return [];
-  const needle = trimmed.toLowerCase();
-  const hits: GraphNodeRow[] = [];
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (
-      (r.label && r.label.toLowerCase().includes(needle)) ||
-      (r.party_name && r.party_name.toLowerCase().includes(needle)) ||
-      (r.prefecture && r.prefecture.toLowerCase().includes(needle)) ||
-      formatPrefectureDisplay(r.prefecture).toLowerCase().includes(needle)
-    ) {
-      hits.push(r);
-      if (hits.length >= limit) break;
-    }
-  }
-  return hits;
-}
-
 async function fetchStaticJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
-  try {
-    const res = await fetch(url, { signal });
-    if (!res.ok) return null;
-    // Guard against Wrangler SPA fallback returning 200 text/html for missing static assets
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (!contentType.includes('application/json')) return null;
-    return (await res.json()) as T;
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    return null;
-  }
+  const res = await fetch(url, { signal });
+  if (!res.ok) return null;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) return null;
+  return (await res.json()) as T;
 }
 
 export async function fetchMeta(): Promise<MetaResponse> {
@@ -127,120 +77,97 @@ export async function fetchMeta(): Promise<MetaResponse> {
   if (staticMeta) return staticMeta;
 
   const res = await fetch('/api/meta');
-  if (!res.ok) throw new Error(`Failed to fetch /api/meta: ${res.status}`);
+  if (!res.ok) throw new Error(`メタデータ取得に失敗しました (${res.status})`);
   return res.json();
 }
 
-export function appendAll<T>(target: T[], items: readonly T[]): void {
-  for (let i = 0; i < items.length; i++) {
-    target.push(items[i]);
-  }
-}
-
-export async function fetchStaticGraphTier(
+export async function fetchOverviewGraph(
   year: string,
-  lod: 1 | 2,
   signal?: AbortSignal
-): Promise<{ fiscal_year: string; lod: number; nodes: GraphNodeRow[]; edges: GraphEdgeRow[] } | null> {
-  const url = `/data/graph_${encodeURIComponent(year)}_t${lod}.json`;
+): Promise<{ fiscal_year: string; lod: number; nodes: GraphNodeRow[]; edges: GraphEdgeRow[] }> {
+  const url = `/data/overview_${encodeURIComponent(year)}.json`;
   const payload = await fetchStaticJson<CompactGraphPayload | ChunkedGraphManifest>(url, signal);
-  if (!payload) return null;
+  if (!payload) {
+    throw new Error(`全体俯瞰データ (${url}) の取得に失敗しました`);
+  }
 
   if ('chunks' in payload && Array.isArray(payload.chunks)) {
-    if (payload.chunks.length === 0) {
-      return { fiscal_year: payload.fiscal_year || year, lod: payload.lod ?? lod, nodes: [], edges: [] };
-    }
     const chunkPayloads = await Promise.all(
-      payload.chunks.map((fn) => fetchStaticJson<CompactGraphPayload>(`/data/${encodeURIComponent(fn)}`, signal))
+      payload.chunks.map((fn) => fetchStaticJson<CompactGraphPayload>(`/data/${fn}`, signal))
     );
     const nodes: GraphNodeRow[] = [];
     const edges: GraphEdgeRow[] = [];
     for (const chunk of chunkPayloads) {
       if (!chunk || !Array.isArray(chunk.node_cols) || !Array.isArray(chunk.edge_cols)) {
-        return null;
+        throw new Error(`全体俯瞰チャンク (${year}) の形式が不正です`);
       }
       const unpacked = unpackCompactGraph(chunk);
       appendAll(nodes, unpacked.nodes);
       appendAll(edges, unpacked.edges);
     }
-    return { fiscal_year: payload.fiscal_year || year, lod: payload.lod ?? lod, nodes, edges };
+    return { fiscal_year: payload.fiscal_year || year, lod: payload.lod ?? 1, nodes, edges };
   }
 
   if (!('node_cols' in payload) || !Array.isArray(payload.node_cols) || !Array.isArray(payload.edge_cols)) {
-    return null;
+    throw new Error(`全体俯瞰データ (${url}) の形式が不正です`);
   }
   return unpackCompactGraph(payload);
 }
 
-export async function fetchGraphChunk(
-  year: string,
-  lod: number,
-  offset = 0,
-  limit = 3000,
-  signal?: AbortSignal
-): Promise<GraphChunkResponse> {
-  const params = new URLSearchParams({
-    year,
-    lod: String(lod),
-    offset: String(offset),
-    limit: String(limit),
-  });
-  const res = await fetch(`/api/graph?${params.toString()}`, { signal });
-  if (!res.ok) throw new Error(`Failed to fetch /api/graph: ${res.status}`);
-  return res.json();
+export async function fetchTileIndex(year: string, signal?: AbortSignal): Promise<TileIndexManifest> {
+  const url = `/data/tiles_${encodeURIComponent(year)}_index.json`;
+  const payload = await fetchStaticJson<TileIndexManifest>(url, signal);
+  if (!payload || !payload.bounds || !Array.isArray(payload.levels)) {
+    throw new Error(`空間タイルインデックス (${url}) の取得に失敗しました`);
+  }
+  return payload;
 }
 
-const searchIndexCache = new Map<string, GraphNodeRow[]>();
-const searchIndexInflight = new Map<string, Promise<GraphNodeRow[] | null>>();
+const MAX_TILE_CACHE = 48;
+const tileMemoryCache = new Map<string, { nodes: GraphNodeRow[]; edges: GraphEdgeRow[] }>();
 
-export async function preloadSearchIndex(year: string): Promise<GraphNodeRow[] | null> {
-  const cached = searchIndexCache.get(year);
-  if (cached) return cached;
+export async function fetchSpatialTile(
+  year: string,
+  tile: SpatialTileSpec,
+  signal?: AbortSignal
+): Promise<{ nodes: GraphNodeRow[]; edges: GraphEdgeRow[] }> {
+  const cacheKey = `${year}:${tile.key}`;
+  const cached = tileMemoryCache.get(cacheKey);
+  if (cached) {
+    tileMemoryCache.delete(cacheKey);
+    tileMemoryCache.set(cacheKey, cached);
+    return cached;
+  }
 
-  const inflight = searchIndexInflight.get(year);
-  if (inflight) return inflight;
-
-  const promise = (async () => {
-    const url = `/data/search_${encodeURIComponent(year)}_all.json`;
-    const payload = await fetchStaticJson<CompactSearchPayload | ChunkedSearchManifest>(url);
-    if (!payload) return null;
-
-    let rows: GraphNodeRow[];
-    if ('chunks' in payload && Array.isArray(payload.chunks)) {
-      const chunkPayloads = await Promise.all(
-        payload.chunks.map((fn) => fetchStaticJson<CompactSearchPayload>(`/data/${encodeURIComponent(fn)}`))
-      );
-      rows = [];
-      for (const chunk of chunkPayloads) {
-        if (!chunk || !Array.isArray(chunk.cols) || !Array.isArray(chunk.rows)) {
-          return null;
-        }
-        appendAll(rows, unpackSearchIndex(chunk));
-      }
-    } else {
-      if (!('cols' in payload) || !Array.isArray(payload.cols) || !Array.isArray(payload.rows)) {
-        return null;
-      }
-      rows = unpackSearchIndex(payload);
+  const payloads = await Promise.all(
+    tile.files.map((relPath) => fetchStaticJson<CompactGraphPayload>(`/data/${relPath}`, signal))
+  );
+  const nodes: GraphNodeRow[] = [];
+  const edges: GraphEdgeRow[] = [];
+  for (const chunk of payloads) {
+    if (!chunk || !Array.isArray(chunk.node_cols) || !Array.isArray(chunk.edge_cols)) {
+      throw new Error(`空間タイル (${tile.key}) の形式が不正です`);
     }
-    searchIndexCache.set(year, rows);
-    return rows;
-  })().finally(() => {
-    searchIndexInflight.delete(year);
-  });
+    const unpacked = unpackCompactGraph(chunk);
+    appendAll(nodes, unpacked.nodes);
+    appendAll(edges, unpacked.edges);
+  }
 
-  searchIndexInflight.set(year, promise);
-  return promise;
+  const result = { nodes, edges };
+  tileMemoryCache.set(cacheKey, result);
+  if (tileMemoryCache.size > MAX_TILE_CACHE) {
+    const oldest = tileMemoryCache.keys().next().value;
+    if (oldest) tileMemoryCache.delete(oldest);
+  }
+  return result;
+}
+
+export function clearTileCache(): void {
+  tileMemoryCache.clear();
 }
 
 export async function searchNodes(year: string, q: string, limit = 20): Promise<GraphNodeRow[]> {
   if (!q.trim()) return [];
-
-  const staticRows = await preloadSearchIndex(year);
-  if (staticRows) {
-    return filterSearchRows(staticRows, q, limit);
-  }
-
   const params = new URLSearchParams({ year, q: q.trim(), limit: String(limit) });
   const res = await fetch(`/api/search?${params.toString()}`);
   if (!res.ok) return [];
@@ -248,12 +175,85 @@ export async function searchNodes(year: string, q: string, limit = 20): Promise<
   return data.results || [];
 }
 
-export async function fetchNodeNeighbors(year: string, nodeId: string): Promise<NodeNeighborsResponse> {
-  const res = await fetch(`/api/node/${encodeURIComponent(nodeId)}/neighbors?year=${encodeURIComponent(year)}`);
+export async function fetchNodeNeighbors(
+  year: string,
+  nodeId: string,
+  totalVolume?: number
+): Promise<NodeNeighborsResponse> {
+  const params = new URLSearchParams({ year });
+  if (typeof totalVolume === 'number' && Number.isFinite(totalVolume)) {
+    params.set('vol', String(Math.round(totalVolume)));
+  }
+  const res = await fetch(`/api/node/${encodeURIComponent(nodeId)}/neighbors?${params.toString()}`);
   if (!res.ok) {
     return { node: null, neighbors: [], edges: [] };
   }
   return res.json();
+}
+
+export function isLocalhostClient(): boolean {
+  if (typeof window === 'undefined') return false;
+  const h = window.location.hostname.toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+}
+
+export async function fetchNodeFeedback(
+  year: string,
+  nodeId: string,
+  reportUid?: number
+): Promise<OcrFeedbackItem[]> {
+  if (!isLocalhostClient()) return [];
+  const params = new URLSearchParams({ year, node_id: nodeId });
+  if (reportUid && reportUid > 0) params.set('report_uid', String(reportUid));
+  const res = await fetch(`/api/feedback?${params.toString()}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { items?: OcrFeedbackItem[] };
+  return data.items || [];
+}
+
+export async function createOcrFeedback(input: {
+  fiscal_year: string;
+  report_uid?: number | null;
+  node_id: string;
+  label: string;
+  node_type: string;
+  issue_type: FeedbackIssueType;
+  note?: string;
+  source_pdf_name?: string;
+  source_pdf_url?: string;
+}): Promise<OcrFeedbackItem | null> {
+  if (!isLocalhostClient()) return null;
+  const res = await fetch('/api/feedback', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(`レビュー記録の保存に失敗しました (${res.status})`);
+  const data = (await res.json()) as { item?: OcrFeedbackItem };
+  return data.item || null;
+}
+
+export async function updateOcrFeedbackStatus(
+  feedbackId: number,
+  status: FeedbackStatus
+): Promise<OcrFeedbackItem | null> {
+  if (!isLocalhostClient()) return null;
+  const res = await fetch('/api/feedback', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ feedback_id: feedbackId, status }),
+  });
+  if (!res.ok) throw new Error(`ステータス更新に失敗しました (${res.status})`);
+  const data = (await res.json()) as { item?: OcrFeedbackItem };
+  return data.item || null;
+}
+
+export async function deleteOcrFeedback(feedbackId: number): Promise<void> {
+  if (!isLocalhostClient()) return;
+  const res = await fetch(`/api/feedback?id=${encodeURIComponent(String(feedbackId))}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`レビュー記録の削除に失敗しました (${res.status})`);
 }
 
 export function mergeNeighborEdges(
