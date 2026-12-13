@@ -11,6 +11,7 @@ FundMesh ローカルサーバー起動スクリプト
 import argparse
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -33,6 +34,9 @@ FALLBACK_PORT = 8062
 HEALTH_PATH = "/"
 PORT_FILE = ROOT_DIR / ".server_port"
 PID_FILE = ROOT_DIR / ".server_pid"
+LOG_FILE = ROOT_DIR / ".wrangler" / "start_server.log"
+STARTUP_TIMEOUT_SEC = 60.0
+STARTUP_HTTP_TIMEOUT_SEC = 3.5
 
 
 def is_http_alive(port: int, health_path: str = HEALTH_PATH, timeout: float = 1.0) -> bool:
@@ -64,6 +68,98 @@ def _kill_pid_tree(pid: int) -> None:
             os.kill(pid, 15)
         except OSError:
             pass
+
+
+def _find_listening_pid(port: int) -> int | None:
+    """指定ポートを LISTENING 中の実プロセス PID を特定する"""
+    if sys.platform != "win32":
+        return None
+    res = subprocess.run(
+        ["netstat", "-ano", "-p", "tcp"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    suffixes = (f"127.0.0.1:{port}", f"0.0.0.0:{port}", f"[::1]:{port}", f"[::]:{port}")
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+            if parts[1] in suffixes and parts[4].isdigit():
+                return int(parts[4])
+    return None
+
+
+def _find_wrangler_pids_to_kill(port: int, saved_pid: int | None) -> list[int]:
+    """指定ポートの LISTENING 子プロセスから親 wrangler (node.exe) を辿り停止対象 PID 群を返す"""
+    listen_pid = _find_listening_pid(port)
+    if sys.platform != "win32":
+        pids = [p for p in (saved_pid, listen_pid) if p]
+        return list(dict.fromkeys(pids))
+
+    ps_script = (
+        "$procs = @{}; "
+        "Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='workerd.exe'\" | "
+        "ForEach-Object { $procs[[int]$_.ProcessId] = $_ }; "
+        f"$cur = {listen_pid if listen_pid is not None else 0}; "
+        "$top = $cur; "
+        "for ($i = 0; $i -lt 5 -and $cur -gt 0 -and $procs.ContainsKey($cur); $i++) { "
+        "  $p = $procs[$cur]; $ppid = [int]$p.ParentProcessId; "
+        "  if ($ppid -gt 0 -and $procs.ContainsKey($ppid) -and ($procs[$ppid].CommandLine -match 'wrangler')) { "
+        "    $top = $ppid; $cur = $ppid "
+        "  } else { break } "
+        "}; "
+        f"$saved = {saved_pid if saved_pid is not None else 0}; "
+        "$res = @(); "
+        "if ($top -gt 0) { $res += $top }; "
+        "if ($saved -gt 0 -and $procs.ContainsKey($saved) -and ($procs[$saved].CommandLine -match 'wrangler')) { $res += $saved }; "
+        "if ($cur -gt 0 -and $res -notcontains $cur) { $res += $cur }; "
+        "$res -join ','"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    found: list[int] = []
+    if res.returncode == 0:
+        for tok in res.stdout.strip().split(","):
+            tok = tok.strip()
+            if tok.isdigit() and int(tok) > 0:
+                val = int(tok)
+                if val not in found:
+                    found.append(val)
+    if not found and listen_pid:
+        found.append(listen_pid)
+    return found
+
+
+def _clear_pid_files() -> None:
+    """記録済みの .server_pid / .server_port を安全に削除する"""
+    for fp in (PID_FILE, PORT_FILE):
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _tail_log(max_lines: int = 20) -> str:
+    """起動ログ末尾を取得する"""
+    if not LOG_FILE.exists():
+        return ""
+    try:
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except OSError:
+        return ""
 
 
 def _is_stale_build(pid_file: Path, dist_index: Path) -> bool:
@@ -155,12 +251,16 @@ def main() -> None:
         if _is_stale_build(PID_FILE, dist_index) or not is_http_alive(check_port):
             should_recycle = True
 
-    if should_recycle and saved_pid is not None:
-        print(f"[*] 古い/応答不正なサーバープロセス (PID: {saved_pid}, Port: {check_port}) を停止して再起動します...")
-        _kill_pid_tree(saved_pid)
-        wait_t0 = time.time()
-        while time.time() - wait_t0 < 5.0 and is_port_in_use(check_port):
-            time.sleep(0.2)
+    if should_recycle:
+        target_pids = _find_wrangler_pids_to_kill(check_port, saved_pid)
+        if target_pids:
+            print(f"[*] 古い/応答不正なサーバープロセス (PID: {target_pids[0]}, Port: {check_port}) を停止して再起動します...")
+            for pid in target_pids:
+                _kill_pid_tree(pid)
+            wait_t0 = time.time()
+            while time.time() - wait_t0 < 5.0 and is_port_in_use(check_port):
+                time.sleep(0.2)
+        _clear_pid_files()
 
     # 1b. すでに稼働中かチェック (8012 または .server_port の保存ポート)
     active_port = None
@@ -202,7 +302,7 @@ def main() -> None:
 
     print(f"[*] ポート {target_port} で wrangler dev --local を起動しています...")
 
-    # 4. バックグラウンドで npx wrangler dev --local を起動
+    # 4. バックグラウンドで wrangler dev --local を起動
     creation_flags = 0
     if sys.platform == "win32":
         creation_flags = (
@@ -210,24 +310,32 @@ def main() -> None:
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
 
-    npx_cmd = "npx.cmd" if sys.platform == "win32" else "npx"
-    server_cmd = [
-        npx_cmd,
-        "wrangler",
+    wrangler_args = [
         "dev",
         "--local",
         "--ip",
         "127.0.0.1",
         "--port",
         str(target_port),
+        "--show-interactive-dev-session=false",
     ]
+    node_cmd = shutil.which("node")
+    wrangler_js = ROOT_DIR / "node_modules" / "wrangler" / "bin" / "wrangler.js"
+    if node_cmd and wrangler_js.exists():
+        server_cmd = [node_cmd, str(wrangler_js), *wrangler_args]
+    else:
+        npx_cmd = "npx.cmd" if sys.platform == "win32" else "npx"
+        server_cmd = [npx_cmd, "wrangler", *wrangler_args]
+
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    log_handle = LOG_FILE.open("w", encoding="utf-8", errors="replace")
     try:
         proc = subprocess.Popen(
             server_cmd,
             cwd=str(ROOT_DIR),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
             creationflags=creation_flags,
             close_fds=True,
         )
@@ -236,6 +344,8 @@ def main() -> None:
         if not args.no_browser:
             input("Enterキーを押して終了してください...")
         sys.exit(1)
+    finally:
+        log_handle.close()
 
     # 5. .server_port と .server_pid に保存
     try:
@@ -248,13 +358,17 @@ def main() -> None:
     print(f"[*] サーバーの応答を確認中 (ポート: {target_port})...")
     t0 = time.time()
     ready = False
-    while time.time() - t0 < 20.0:
+    while time.time() - t0 < STARTUP_TIMEOUT_SEC:
         if proc.poll() is not None:
+            _clear_pid_files()
             print(f"[エラー] FundMesh サーバープロセスが異常終了しました (code={proc.returncode})。", file=sys.stderr)
+            tail = _tail_log()
+            if tail:
+                print(tail, file=sys.stderr)
             if not args.no_browser:
                 input("Enterキーを押して終了してください...")
             sys.exit(1)
-        if is_http_alive(target_port):
+        if is_port_in_use(target_port) and is_http_alive(target_port, timeout=STARTUP_HTTP_TIMEOUT_SEC):
             ready = True
             break
         time.sleep(0.3)
@@ -262,10 +376,14 @@ def main() -> None:
     url = f"http://localhost:{target_port}/"
     if not ready:
         print(f"[エラー] ポート {target_port} での FundMesh サーバー応答待機がタイムアウトしました。", file=sys.stderr)
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            proc.terminate()
+        _kill_pid_tree(proc.pid)
+        listen_pid = _find_listening_pid(target_port)
+        if listen_pid and listen_pid != proc.pid:
+            _kill_pid_tree(listen_pid)
+        _clear_pid_files()
+        tail = _tail_log()
+        if tail:
+            print(tail, file=sys.stderr)
         if not args.no_browser:
             input("Enterキーを押して終了してください...")
         sys.exit(1)
