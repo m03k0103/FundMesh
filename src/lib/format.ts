@@ -17,7 +17,7 @@ export function formatYenCompact(amount: number | null | undefined): string {
   return `${Math.round(n).toLocaleString('ja-JP')}円`;
 }
 
-export function getNodeTypeLabel(type: NodeType): string {
+export function getNodeTypeLabel(type: NodeType, orgCategory?: string): string {
   switch (type) {
     case 'party':
       return '政党';
@@ -26,7 +26,7 @@ export function getNodeTypeLabel(type: NodeType): string {
     case 'organization':
       return '政治団体';
     case 'corp':
-      return '法人・団体';
+      return orgCategory === '政治団体' ? '政治団体' : '法人・団体';
     case 'individual':
       return '個人';
     case 'other_income':
@@ -93,4 +93,29 @@ export function getPartyFormalName(partyName: string): string {
 export function formatPrefectureDisplay(prefecture: string | null | undefined): string {
   const trimmed = (prefecture || '').trim();
   return trimmed === '総務省' ? '全国' : trimmed;
+}
+
+/** 国税庁 13 桁法人番号（先頭チェックディジット含む）の妥当性を検証する。 */
+export function isValidCorporateNumber(value: string | null | undefined): boolean {
+  const s = (value || '').trim();
+  if (!/^[1-9]\d{12}$/.test(s)) return false;
+  let total = 0;
+  for (let i = 0; i < 12; i++) {
+    const ch = Number(s[12 - i]);
+    const weight = i % 2 === 0 ? 1 : 2;
+    total += ch * weight;
+  }
+  const expectedCheckDigit = 9 - (total % 9);
+  return Number(s[0]) === expectedCheckDigit;
+}
+
+/** 法人番号が特定されている法人ノード向けの国税庁法人番号公表サイト URL を返す。 */
+export function getNtaCorporateUrl(
+  nodeId: string | null | undefined,
+  nodeType?: string | null
+): string | null {
+  if (nodeType && nodeType !== 'corp') return null;
+  const s = (nodeId || '').trim();
+  if (!isValidCorporateNumber(s)) return null;
+  return `https://www.houjin-bangou.nta.go.jp/henkorireki-johoto.html?selHouzinNo=${s}`;
 }

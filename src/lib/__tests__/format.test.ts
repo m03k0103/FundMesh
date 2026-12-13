@@ -6,6 +6,8 @@ import {
   getEdgeColor,
   getEdgeSize,
   getNodeTypeLabel,
+  getNtaCorporateUrl,
+  isValidCorporateNumber,
 } from '../format';
 
 describe('FundMesh formatting helpers', () => {
@@ -30,5 +32,20 @@ describe('FundMesh formatting helpers', () => {
     expect(formatPrefectureDisplay('総務省')).toBe('全国');
     expect(formatPrefectureDisplay('神奈川県')).toBe('神奈川県');
     expect(formatPrefectureDisplay('')).toBe('');
+  });
+
+  it('validates 13-digit corporate numbers and builds NTA Publication Site URLs', () => {
+    expect(isValidCorporateNumber('7180001007771')).toBe(true);
+    expect(isValidCorporateNumber('8180001007771')).toBe(false);
+    expect(isValidCorporateNumber('U000000000002')).toBe(false);
+    expect(isValidCorporateNumber('D000000004552')).toBe(false);
+
+    expect(getNtaCorporateUrl('7180001007771', 'corp')).toBe(
+      'https://www.houjin-bangou.nta.go.jp/henkorireki-johoto.html?selHouzinNo=7180001007771'
+    );
+    expect(getNtaCorporateUrl('8180001007771', 'corp')).toBeNull();
+    expect(getNtaCorporateUrl('U000000000002', 'corp')).toBeNull();
+    expect(getNtaCorporateUrl('D000000004552', 'organization')).toBeNull();
+    expect(getNtaCorporateUrl('7180001007771', 'organization')).toBeNull();
   });
 });
