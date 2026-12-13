@@ -20,20 +20,19 @@
 
 ---
 
-## 2. `Giin`（データ基盤）とのインターフェース契約（片方向 SSoT）
+## 2. Data Platform とのインターフェース契約（片方向 SSoT）
 
-1. **参照対象（2 ファイル限定）**
-   - `FundMesh` が外部リポジトリ（`Giin` または将来の独立データ基盤リポジトリ）から参照するファイルは、以下の **2 ファイルのみ** に限定します：
-     1. `data/political_funds_public.db`（公開用 SQLite DB：詳細住所カラム物理除外済み）
-     2. `party_colors.js`（`window.PARTY_COLOR_MAP`：政党カラーパレットの Single Source of Truth）
+1. **参照対象（1 ファイル限定）**
+   - `FundMesh` が Data Platform（`GIIN_DIR` または将来の独立データ基盤リポジトリ）から直接参照するファイルは、以下の **1 ファイルのみ** に限定します（`Giin` ダッシュボード側の JS ファイル `party_colors.js` 等は参照しない）：
+     1. `data/political_funds_public.db`（公開用 SQLite DB：詳細住所カラム物理除外済み、政党カラー定義 `parties.color_hex` を内包）
 
 2. **参照パスの疎結合指定（`GIIN_DIR` 環境変数）**
-   - [`scripts/export_from_giin.py`](file:///d:/dev/FundMesh/scripts/export_from_giin.py) は、環境変数 `GIIN_DIR`（または CLI 引数 `--giin-dir`）でデータ参照元ディレクトリを指定できます。未設定時は兄弟ディレクトリ `../Giin` をデフォルト解決します（将来の 3 リポジトリ分離 `Track [Repo-Three-Way-Split]` に備えた疎結合契約）。
-   - 政党カラーを `FundMesh` 側に重複ハードコードしてはならず、常に `party_colors.js`（および公開 DB `parties.color_hex`）から引き継ぎます。
+   - [`scripts/export_from_giin.py`](file:///d:/dev/FundMesh/scripts/export_from_giin.py) は、環境変数 `GIIN_DIR`（または CLI 引数 `--giin-dir`）でデータ基盤ディレクトリを指定できます。未設定時は兄弟ディレクトリ `../Giin` をデフォルト解決します（将来の 3 リポジトリ分離 `Track [Repo-Three-Way-Split]` に備えた疎結合契約）。
+   - 政党カラーを `FundMesh` 側に重複ハードコードしたり、`Giin` の `party_colors.js` を参照してはならず、常に公開 DB `parties.color_hex` から取得します。
 
 3. **ローカル起動時の `AbrGeocoder` 同時起動と Fail-Fast 原則（`CR-OQ-08` / Drop 63）**
-   - ローカル起動経路（[`start.bat`](file:///d:/dev/FundMesh/start.bat), `npm run dev`, `npm run preview`）は [`scripts/ensure_abr_server.py`](file:///d:/dev/FundMesh/scripts/ensure_abr_server.py) を通じて `Giin` 配下のデジタル庁 `AbrGeocoder` REST サーバー（Port `8013`）を同時起動・死活検証します。
-   - `AbrGeocoder`・`political_funds_public.db`（必須テーブル欠落含む）・`party_colors.js`・`seed_batches_*`（0バッチ含む）等の必須ローカルサービス・ファイルが不在または異常な場合は、ルールベースや空データへフォールバックせず即時エラー停止します。
+   - ローカル起動経路（[`start.bat`](file:///d:/dev/FundMesh/start.bat), `npm run dev`, `npm run preview`）は [`scripts/ensure_abr_server.py`](file:///d:/dev/FundMesh/scripts/ensure_abr_server.py) を通じてデータ基盤配下のデジタル庁 `AbrGeocoder` REST サーバー（Port `8013`）を同時起動・死活検証します。
+   - `AbrGeocoder`・`political_funds_public.db`（必須テーブル欠落および `parties.color_hex` 未設定含む）・`seed_batches_*`（0バッチ含む）等の必須ローカルサービス・ファイルが不在または異常な場合は、ルールベースや空データへフォールバックせず即時エラー停止します。
 
 ---
 
