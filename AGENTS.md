@@ -14,8 +14,8 @@
    - 本リポジトリは **FundMesh**（React 19 + TypeScript + Sigma.js v3 + Cloudflare Workers / D1 による政治資金フロー可視化 Web アプリケーション）のみを管理します。
    - 政治資金データ収集・OCR・名寄せパイプライン（`[DP]`）や国会議員属性ダッシュボード（`[GI]`）のコード・DB 生成ロジックは本リポジトリに含めません。
 
-2. **親マスタードキュメント（`Drops.md`）の一元管理**
-   - `[DP]`・`[GI]`・`[FM]` の 3 領域を横断する Track / Drop ロードマップおよび開発履歴の親マスターは [`D:\dev\Giin\Drops.md`](file:///d:/dev/Giin/Drops.md) で一元管理します。
+2. **親マスタードキュメント（`Drops.md`）および全体設計書の参照**
+   - `[DP]`・`[GI]`・`[FM]` の 3 領域を横断する Track / Drop ロードマップおよび開発履歴の親マスターは [`D:\dev\Giin\Drops.md`](file:///d:/dev/Giin/Drops.md) で一元管理し、全体データフロー・ER 設計の正本は [`D:\dev\Giin\docs\ssot_architecture_and_er.md`](file:///d:/dev/Giin/docs/ssot_architecture_and_er.md) を参照します。
    - `[FM]` 領域で機能追加・仕様変更・計画着手または完了を行った際は、[`D:\dev\Giin\Drops.md`](file:///d:/dev/Giin/Drops.md) の該当 Track / Drop をあわせて更新してください。
 
 ---
@@ -49,19 +49,22 @@
 
 ---
 
-## 4. 開発・品質検証コマンド
+## 4. 検証ゲート（変更スコープ別）
 
-変更後は、目的に応じて以下の検証を実行しエラー 0 件を確認してください：
+変更内容に応じて過不足のない検証ゲートを選択し、エラー 0 件を確認してください：
 
-```bash
-# データエクスポートスクリプト単体テスト
-python -m unittest scripts/test_export_from_giin.py -v
-
-# フロントエンド単体テスト (Vitest)
-npm test
-
-# TypeScript 型チェック + 本番ビルド
-npm run build
-```
+| 変更領域 | 必須検証コマンド | 合格基準 |
+|:---|:---|:---|
+| **エクスポータ / D1 台帳 (`scripts/*.py`)** | `python -m unittest scripts/test_export_from_giin.py -v` | 契約・匿名化・空間タイル検証全合格 |
+| **公開静的資産の匿名化・サイズ検証** | `python scripts/verify_public_assets.py` | `individual` 実名漏洩 0 件・単一 JSON `< 25 MiB` |
+| **フロントエンド / Worker (`src/`, `worker/`)** | `npm test` および `npm run build` | Vitest 全合格・`tsc -b && vite build` エラー 0 件 |
 
 UI・フロントエンドを変更した場合は、[`Design.md`](file:///D:/dev/Orchestration/Design.md) に定められた 4 段階の Design Quality Gate（静的検査・単体テスト・実ブラウザ動作/テーマ確認・認知負荷レビュー）を遵守してください。
+
+---
+
+## 5. 並列エージェント・Worktree 運用規約
+
+1. **既存 WIP がある場合の隔離 (`git worktree`)**: `git status` 上に他タスクの未コミット変更が存在する場合、作業ツリーへ直接上書き・一括 `git add` を行わず、専用 `git worktree` で隔離実装・検証・Push すること。
+2. **共有ローカルポート（`8012` / `8013`）の非干渉**: ローカル確認用 `wrangler dev`（Port `8012`）およびデータ基盤側の共有 ABR ジオコーダ（Port `8013`）を、他セッションの稼働有無を確認せず無断停止しないこと。
+3. **本番操作の禁止**: `--remote` 付き D1 シードおよび `wrangler deploy`（`npm run deploy`）は、ユーザーの明示的な指示があるまで実行しないこと。
