@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   appendAll,
+  checkOrganizationBalance,
   clearTileCache,
   fetchOverviewGraph,
   fetchSpatialTile,
@@ -336,5 +337,77 @@ describe('staticSnapshot helpers', () => {
       mkEdge('e_c2', UID_ORG1, UID_CORP1, 'income', 100_000),
     ]);
     expect(corpPart.incoming.map((e) => e.edge_id)).toEqual(['e_c1', 'e_c2']);
+  });
+
+  it('checkOrganizationBalance detects exact match vs income/expense mismatch against Form 2 totals', () => {
+    const mkOrg = (total_in: number, total_out: number) => ({
+      fiscal_year: 'R7',
+      node_id: UID_ORG1,
+      node_type: 'organization' as const,
+      label: '甲団体',
+      party_name: '自民',
+      color: '#D32F2F',
+      x: 0,
+      y: 0,
+      size: 10,
+      total_in,
+      total_out,
+      total_volume: total_in + total_out,
+      lod_tier: 1,
+      org_category: '資金管理団体',
+      prefecture: '東京都',
+      occupation: '',
+      diet_member_id: '',
+      house: '',
+      source_pdf_name: '',
+      source_pdf_url: '',
+    });
+    const inEdge = {
+      fiscal_year: 'R7',
+      edge_id: 'e_in',
+      source_id: UID_CORP1,
+      target_id: UID_ORG1,
+      edge_type: 'income' as const,
+      amount: 100_000,
+      tx_count: 1,
+      lod_tier: 1,
+      category: '寄附',
+      source_pdf_name: '',
+      source_pdf_url: '',
+      report_uid: 100,
+    };
+    const outEdge = {
+      fiscal_year: 'R7',
+      edge_id: 'e_out',
+      source_id: UID_ORG1,
+      target_id: UID_CORP2,
+      edge_type: 'expense' as const,
+      amount: 200_000,
+      tx_count: 1,
+      lod_tier: 1,
+      category: '組織活動費',
+      source_pdf_name: '',
+      source_pdf_url: '',
+      report_uid: 100,
+    };
+
+    const ok = checkOrganizationBalance(mkOrg(150_000, 260_000), [inEdge], [outEdge], 50_000, 60_000);
+    expect(ok).toEqual({
+      incomeSum: 150_000,
+      expenseSum: 260_000,
+      incomeMatches: true,
+      expenseMatches: true,
+      isConsistent: true,
+    });
+
+    const incMismatch = checkOrganizationBalance(mkOrg(80_000, 260_000), [inEdge], [outEdge], 0, 60_000);
+    expect(incMismatch.incomeMatches).toBe(false);
+    expect(incMismatch.expenseMatches).toBe(true);
+    expect(incMismatch.isConsistent).toBe(false);
+
+    const expMismatch = checkOrganizationBalance(mkOrg(150_000, 0), [inEdge], [outEdge], 50_000, 0);
+    expect(expMismatch.incomeMatches).toBe(true);
+    expect(expMismatch.expenseMatches).toBe(false);
+    expect(expMismatch.isConsistent).toBe(false);
   });
 });

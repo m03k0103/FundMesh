@@ -969,8 +969,8 @@ def build_graph_for_year(
             source_pdf_url=om['src_pdf_url'],
             report_uid=om['report_uid'],
         )
-        nodes[org_nid]['total_in'] = om['eff_inc']
-        nodes[org_nid]['total_out'] = om['eff_exp']
+        nodes[org_nid]['total_in'] = om['inc_curr']
+        nodes[org_nid]['total_out'] = om['exp_tot']
         nodes[org_nid]['total_volume'] = om['volume']
 
         party_vol[primary_party] += om['volume']
@@ -1097,7 +1097,7 @@ def build_graph_for_year(
             nodes[dnid]['total_volume'] += amt
             add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
 
-        rem_inc = max(0, om['eff_inc'] - itemized_inc)
+        rem_inc = max(0, om['inc_curr'] - itemized_inc)
         if rem_inc > 0:
             oin_nid = fm_keys.make_node_id(org_uid, 'other_in')
             ensure_node(
@@ -1192,7 +1192,7 @@ def build_graph_for_year(
                 edge_cat = exp_cat or exp_group or '支出'
             add_edge(org_nid, rnid, 'expense', amt, cnt, elod, edge_cat, er['src_pdf'], er['src_pdf_url'], rep_uid)
 
-        rem_exp = max(0, om['eff_exp'] - itemized_exp)
+        rem_exp = max(0, om['exp_tot'] - itemized_exp)
         if rem_exp > 0:
             oex_nid = fm_keys.make_node_id(org_uid, 'other_out')
             ensure_node(

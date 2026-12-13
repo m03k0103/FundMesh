@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check } from 'lucide-react';
+import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check, AlertTriangle } from 'lucide-react';
 import type { FeedbackIssueType, GraphEdgeRow, GraphNodeRow, OcrFeedbackItem } from '../types/graph';
 import {
+  checkOrganizationBalance,
   createOcrFeedback,
   deleteOcrFeedback,
   fetchNodeFeedback,
   isLocalhostClient,
+  partitionDetailEdges,
   updateOcrFeedbackStatus,
 } from '../lib/api';
 import { formatPrefectureDisplay, formatYen, getEdgeTypeLabel, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
-import { partitionDetailEdges } from '../lib/api';
 
 function isSafeHttpUrl(url: string | undefined): url is string {
   return Boolean(url && /^https?:\/\//i.test(url));
@@ -147,6 +148,10 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   if (!selectedNode) return null;
 
   const { incoming, outgoing, affiliations } = partitionDetailEdges(selectedNode, neighborEdges);
+  const orgBalance =
+    selectedNode.node_type === 'organization' && !isLoadingNeighbors
+      ? checkOrganizationBalance(selectedNode, incoming, outgoing, otherIncomeAmount, otherExpenseAmount)
+      : null;
 
   return (
     <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
@@ -221,20 +226,75 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
       {/* Income / Expense KPI cards */}
       <div className="grid grid-cols-2 gap-2 mb-3">
         <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
-          <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--income-color)' }}>
-            <ArrowDownLeft className="w-3.5 h-3.5" />
-            <span>収入（IN）</span>
+          <div className="text-[11px] flex items-center justify-between gap-1" style={{ color: 'var(--income-color)' }}>
+            <span className="flex items-center gap-1">
+              <ArrowDownLeft className="w-3.5 h-3.5" />
+              <span>収入（IN）</span>
+            </span>
+            {orgBalance && !orgBalance.incomeMatches && (
+              <span
+                className="text-[10px] font-semibold px-1 py-0.5 rounded border shrink-0"
+                style={{
+                  backgroundColor: 'var(--notice-bg)',
+                  borderColor: 'var(--notice-border)',
+                  color: 'var(--notice-text)',
+                }}
+              >
+                データ調整中
+              </span>
+            )}
           </div>
           <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_in)}</div>
         </div>
         <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
-          <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--expense-color)' }}>
-            <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>支出（OUT）</span>
+          <div className="text-[11px] flex items-center justify-between gap-1" style={{ color: 'var(--expense-color)' }}>
+            <span className="flex items-center gap-1">
+              <ArrowUpRight className="w-3.5 h-3.5" />
+              <span>支出（OUT）</span>
+            </span>
+            {orgBalance && !orgBalance.expenseMatches && (
+              <span
+                className="text-[10px] font-semibold px-1 py-0.5 rounded border shrink-0"
+                style={{
+                  backgroundColor: 'var(--notice-bg)',
+                  borderColor: 'var(--notice-border)',
+                  color: 'var(--notice-text)',
+                }}
+              >
+                データ調整中
+              </span>
+            )}
           </div>
           <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_out)}</div>
         </div>
       </div>
+
+      {orgBalance && !orgBalance.isConsistent && (
+        <div
+          id="detail-balance-mismatch-notice"
+          className="mb-3 px-2.5 py-2 rounded-xl border text-[11px] flex items-start gap-2 leading-snug"
+          style={{
+            backgroundColor: 'var(--notice-bg)',
+            borderColor: 'var(--notice-border)',
+            color: 'var(--notice-text)',
+          }}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-semibold">データ調整中（総括表と明細合計が一致していません）</div>
+            {!orgBalance.incomeMatches && (
+              <div className="opacity-90 font-mono text-[10px] break-all">
+                収入（IN）≠ 主な収入元＋その他の収入（合計 {formatYen(orgBalance.incomeSum)}）
+              </div>
+            )}
+            {!orgBalance.expenseMatches && (
+              <div className="opacity-90 font-mono text-[10px] break-all">
+                支出（OUT）≠ 主な支出先＋その他の支出（合計 {formatYen(orgBalance.expenseSum)}）
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {isLoadingNeighbors ? (
         <div className="text-xs opacity-70 py-3 text-center">近傍の資金フローを取得中...</div>

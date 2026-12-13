@@ -730,6 +730,23 @@ class EntityIdUnificationTest(unittest.TestCase):
             self.assertFalse(any('山田 実名' in r['label'] for r in search_pub))
             self.assertTrue(any(b['node_id'] == UID_ORG_1 for b in bundle_pub))
 
+    def test_org_uses_form2_totals_even_when_itemized_exceeds_summary(self):
+        # Update ORG_3 so Form 2 income_current_year < itemized income (0 < 0 or 100k < 250k) and total_expense < itemized expense (150k < 300k)
+        self.conn.execute(
+            'UPDATE reports SET income_current_year = 100000, total_expense = 150000 WHERE report_uid = 103'
+        )
+        self.conn.execute(
+            "INSERT INTO income_lines VALUES ('103-07-1', 103, ?, '法人その他の団体', 'テスト商事株式会社', '東京都', '', '', 250000, 0, 'r3.pdf', 'r3.pdf')",
+            (UID_CORP_VALID,),
+        )
+        self.conn.commit()
+        _meta, nodes, _edges = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=True)
+        nmap = {n['node_id']: n for n in nodes}
+        self.assertEqual(nmap[UID_ORG_3]['total_in'], 100_000)
+        self.assertEqual(nmap[UID_ORG_3]['total_out'], 150_000)
+        self.assertNotIn(fm_keys.make_node_id(UID_ORG_3, 'other_in'), nmap)
+        self.assertNotIn(fm_keys.make_node_id(UID_ORG_3, 'other_out'), nmap)
+
 
 class KeyContractTest(unittest.TestCase):
     def test_keys_module_matches_giin_contract(self):
