@@ -5,12 +5,54 @@ export interface Env {
   ASSETS: Fetcher;
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+const STATIC_NODE_COLS = [
+  'fiscal_year',
+  'node_id',
+  'node_type',
+  'label',
+  'party_name',
+  'color',
+  'x',
+  'y',
+  'size',
+  'total_in',
+  'total_out',
+  'total_volume',
+  'lod_tier',
+  'org_category',
+  'prefecture',
+  'occupation',
+  'diet_member_id',
+  'house',
+  'source_pdf_name',
+  'source_pdf_url',
+  'report_uid',
+] as const;
+
+const STATIC_EDGE_COLS = [
+  'fiscal_year',
+  'edge_id',
+  'source_id',
+  'target_id',
+  'edge_type',
+  'amount',
+  'tx_count',
+  'lod_tier',
+  'category',
+  'source_pdf_name',
+  'source_pdf_url',
+  'report_uid',
+] as const;
+
+const ALLOWED_ISSUE_TYPES = new Set(['amount_error', 'merge_error', 'category_error', 'other']);
+const ALLOWED_FEEDBACK_STATUSES = new Set(['open', 'resolved']);
+
+function jsonResponse(data: unknown, status = 200, cacheControl = 'public, max-age=60'): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'public, max-age=60',
+      'cache-control': cacheControl,
     },
   });
 }
@@ -20,6 +62,76 @@ function parseIntParam(val: string | null, fallback: number, min = 0, max = 1000
   const n = Number.parseInt(val, 10);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+function isLocalhostHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+}
+
+function extractHostnameFromHeader(hostHeader: string | null): string {
+  if (!hostHeader) return '';
+  const trimmed = hostHeader.trim();
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    return close !== -1 ? trimmed.slice(0, close + 1) : trimmed;
+  }
+  return trimmed.split(':')[0] || '';
+}
+
+function isLocalhostRequest(request: Request, url: URL): boolean {
+  // Cloudflare Workers 本番エッジ経由は常に拒否
+  if (request.headers.has('cf-ray')) return false;
+  if (!isLocalhostHost(url.hostname)) return false;
+  const headerHost = extractHostnameFromHeader(request.headers.get('host'));
+  if (headerHost && !isLocalhostHost(headerHost)) return false;
+  const forwardedHost = extractHostnameFromHeader(request.headers.get('x-forwarded-host'));
+  if (forwardedHost && !isLocalhostHost(forwardedHost)) return false;
+  const origin = request.headers.get('origin');
+  if (origin) {
+    try {
+      if (!isLocalhostHost(new URL(origin).hostname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function mapTuple(cols: readonly string[], tuple: unknown[]): Record<string, unknown> {
+  const obj: Record<string, unknown> = {};
+  for (let i = 0; i < cols.length; i++) {
+    obj[cols[i]] = tuple[i];
+  }
+  return obj;
+}
+
+function unpackBundleJson(rawJson: string) {
+  const parsed = JSON.parse(rawJson) as [
+    unknown[],
+    unknown[][],
+    unknown[][],
+    number,
+    number,
+  ];
+  const node = Array.isArray(parsed[0]) ? mapTuple(STATIC_NODE_COLS, parsed[0]) : null;
+  const neighbors = Array.isArray(parsed[1]) ? parsed[1].map((r) => mapTuple(STATIC_NODE_COLS, r)) : [];
+  const edges = Array.isArray(parsed[2]) ? parsed[2].map((r) => mapTuple(STATIC_EDGE_COLS, r)) : [];
+  const other_income_amount = Number(parsed[3]) || 0;
+  const other_expense_amount = Number(parsed[4]) || 0;
+  return { node, neighbors, edges, other_income_amount, other_expense_amount };
+}
+
+function nullableText(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function nullablePositiveInt(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
 }
 
 export default {
@@ -34,17 +146,18 @@ export default {
     try {
       // 1. GET /api/meta
       if (pathname === '/api/meta') {
-        const yearsRes = await env.DB.prepare(
-          'SELECT fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense FROM meta_years ORDER BY fiscal_year DESC'
-        ).all();
-
-        const partiesRes = await env.DB.prepare(
-          `SELECT party_name, color, COUNT(*) AS node_count, SUM(total_volume) AS volume
-           FROM graph_nodes
-           WHERE node_type = 'organization' AND party_name != ''
-           GROUP BY party_name, color
-           ORDER BY volume DESC`
-        ).all();
+        const [yearsRes, partiesRes] = await Promise.all([
+          env.DB.prepare(
+            'SELECT fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense FROM meta_years ORDER BY fiscal_year DESC'
+          ).all(),
+          env.DB.prepare(
+            `SELECT party_name, color, COUNT(*) AS node_count, SUM(total_volume) AS volume
+             FROM entity_search
+             WHERE node_type = 'organization' AND party_name != ''
+             GROUP BY party_name, color
+             ORDER BY volume DESC`
+          ).all(),
+        ]);
 
         return jsonResponse({
           years: yearsRes.results || [],
@@ -52,173 +165,219 @@ export default {
         });
       }
 
-      // 2. GET /api/graph?year=R7&lod=1&offset=0&limit=3000&party=all
-      if (pathname === '/api/graph') {
-        const fy = searchParams.get('year') || 'R7';
-        const lod = parseIntParam(searchParams.get('lod'), 1, 1, 3);
-        const offset = parseIntParam(searchParams.get('offset'), 0, 0, 500000);
-        const limit = parseIntParam(searchParams.get('limit'), 3000, 100, 6000);
-        const party = searchParams.get('party') || 'all';
-
-        let nodeSql =
-          'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
-          'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-          'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
-          "FROM graph_nodes WHERE fiscal_year = ? AND lod_tier = ? AND node_type NOT IN ('other_income', 'other_expense')";
-        const nodeArgs: unknown[] = [fy, lod];
-        if (party && party !== 'all') {
-          nodeSql += " AND (party_name = ? OR node_type IN ('corp', 'individual'))";
-          nodeArgs.push(party);
-        }
-        nodeSql += ' ORDER BY total_volume DESC LIMIT ? OFFSET ?';
-        nodeArgs.push(limit + 1, offset);
-
-        const nodesRes = await env.DB.prepare(nodeSql).bind(...nodeArgs).all();
-        const rawNodes = nodesRes.results || [];
-        const hasMoreNodes = rawNodes.length > limit;
-        const nodes = hasMoreNodes ? rawNodes.slice(0, limit) : rawNodes;
-
-        const edgesRes = await env.DB.prepare(
-          'SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid ' +
-            "FROM graph_edges WHERE fiscal_year = ? AND lod_tier = ? AND source_id NOT LIKE '%#other_in' AND target_id NOT LIKE '%#other_out' " +
-            'ORDER BY amount DESC LIMIT ? OFFSET ?'
-        )
-          .bind(fy, lod, limit + 1, offset)
-          .all();
-        const rawEdges = edgesRes.results || [];
-        const hasMoreEdges = rawEdges.length > limit;
-        const edges = hasMoreEdges ? rawEdges.slice(0, limit) : rawEdges;
-
-        return jsonResponse({
-          fiscal_year: fy,
-          lod,
-          nodes,
-          edges,
-          has_more_nodes: hasMoreNodes,
-          has_more_edges: hasMoreEdges,
-          next_offset: offset + limit,
-        });
-      }
-
-      // 3. GET /api/search?year=R7&q=...&limit=20
+      // 2. GET /api/search?year=R7&q=...&party=...&pref=...&type=...&limit=20
       if (pathname === '/api/search') {
         const fy = searchParams.get('year') || 'R7';
         const q = (searchParams.get('q') || '').trim();
+        const party = (searchParams.get('party') || '').trim();
+        const pref = (searchParams.get('pref') || '').trim();
+        const nodeType = (searchParams.get('type') || '').trim();
         const limit = parseIntParam(searchParams.get('limit'), 20, 1, 50);
-        if (!q) {
+
+        if (!q && (!party || party === 'all') && !pref && !nodeType) {
           return jsonResponse({ results: [] });
         }
-        const pattern = `%${q}%`;
-        const res = await env.DB.prepare(
+
+        const clauses: string[] = ['fiscal_year = ?'];
+        const args: unknown[] = [fy];
+
+        if (q) {
+          const pattern = `%${q}%`;
+          if (q.includes('全国')) {
+            clauses.push("(label LIKE ? OR party_name LIKE ? OR prefecture LIKE ? OR prefecture = '総務省')");
+            args.push(pattern, pattern, pattern);
+          } else {
+            clauses.push('(label LIKE ? OR party_name LIKE ? OR prefecture LIKE ?)');
+            args.push(pattern, pattern, pattern);
+          }
+        }
+        if (party && party !== 'all') {
+          clauses.push('party_name = ?');
+          args.push(party);
+        }
+        if (pref) {
+          clauses.push('prefecture = ?');
+          args.push(pref === '全国' ? '総務省' : pref);
+        }
+        if (nodeType && nodeType !== 'all') {
+          clauses.push('node_type = ?');
+          args.push(nodeType);
+        }
+
+        args.push(limit);
+        const sql =
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
-            'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-            'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
-            "FROM graph_nodes WHERE fiscal_year = ? AND node_type NOT IN ('other_income', 'other_expense') " +
-            'AND (label LIKE ? OR party_name LIKE ? OR prefecture LIKE ?) ' +
-            'ORDER BY total_volume DESC LIMIT ?'
-        )
-          .bind(fy, pattern, pattern, pattern, limit)
-          .all();
+          'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
+          'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
+          `FROM entity_search WHERE ${clauses.join(' AND ')} ` +
+          'ORDER BY neg_volume ASC, node_id ASC LIMIT ?';
+
+        const res = await env.DB.prepare(sql).bind(...args).all();
         return jsonResponse({ results: res.results || [] });
       }
 
-      // 4. GET /api/node/:id/neighbors?year=R7
-      const nodeMatch = pathname.match(/^\/api\/node\/(.+)\/neighbors$/);
-      if (nodeMatch) {
+      // 3. GET /api/node/:id/neighbors?year=R7&vol=...
+      const match = pathname.match(/^\/api\/node\/([^/]+)\/neighbors$/);
+      if (match) {
+        const nodeId = decodeURIComponent(match[1]);
         const fy = searchParams.get('year') || 'R7';
-        const nodeId = decodeURIComponent(nodeMatch[1]);
+        const volRaw = searchParams.get('vol');
 
-        const nodeRow = await env.DB.prepare(
-          'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
-            'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
-            'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
-            'FROM graph_nodes WHERE fiscal_year = ? AND node_id = ?'
+        const bundleRow = await env.DB.prepare(
+          'SELECT bundle_json FROM node_bundles WHERE fiscal_year = ? AND node_id = ?'
         )
           .bind(fy, nodeId)
-          .first();
+          .first<{ bundle_json?: string }>();
 
-        if (!nodeRow) {
-          return jsonResponse({ node: null, neighbors: [], edges: [], other_income_amount: 0, other_expense_amount: 0 }, 404);
+        if (bundleRow && bundleRow.bundle_json) {
+          return jsonResponse(unpackBundleJson(bundleRow.bundle_json));
         }
 
-        const [edgesRes, otherRes] = await Promise.all([
-          env.DB.prepare(
-            `SELECT * FROM (
-               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid
-               FROM graph_edges
-               WHERE fiscal_year = ? AND source_id = ? AND target_id NOT LIKE '%#other_out'
-               UNION ALL
-               SELECT fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid
-               FROM graph_edges
-               WHERE fiscal_year = ? AND target_id = ? AND source_id NOT LIKE '%#other_in'
-             ) ORDER BY amount DESC LIMIT 400`
-          )
-            .bind(fy, nodeId, fy, nodeId)
-            .all(),
-          env.DB.prepare(
-            `SELECT source_id, target_id, amount
-             FROM graph_edges
-             WHERE fiscal_year = ? AND target_id = ? AND source_id LIKE '%#other_in'
-             UNION ALL
-             SELECT source_id, target_id, amount
-             FROM graph_edges
-             WHERE fiscal_year = ? AND source_id = ? AND target_id LIKE '%#other_out'`
-          )
-            .bind(fy, nodeId, fy, nodeId)
-            .all(),
-        ]);
-        const edges = (edgesRes.results || []) as Array<{ source_id: string; target_id: string }>;
-
-        let otherIncomeAmount = 0;
-        let otherExpenseAmount = 0;
-        for (const row of (otherRes.results || []) as Array<{ source_id: string; target_id: string; amount: number }>) {
-          if (row.source_id.endsWith('#other_in')) {
-            otherIncomeAmount += Number(row.amount) || 0;
-          } else if (row.target_id.endsWith('#other_out')) {
-            otherExpenseAmount += Number(row.amount) || 0;
+        let leafRow: { leaf_bundle_json?: string } | null = null;
+        if (volRaw !== null && volRaw !== '') {
+          const vol = Number(volRaw);
+          if (Number.isFinite(vol)) {
+            const negVol = -Math.round(vol);
+            leafRow = await env.DB.prepare(
+              'SELECT leaf_bundle_json FROM entity_search WHERE fiscal_year = ? AND neg_volume = ? AND node_id = ?'
+            )
+              .bind(fy, negVol, nodeId)
+              .first<{ leaf_bundle_json?: string }>();
           }
         }
-
-        const neighborIds = Array.from(
-          new Set(
-            edges
-              .flatMap((e) => [e.source_id, e.target_id])
-              .filter((id) => id && id !== nodeId)
+        if (!leafRow) {
+          leafRow = await env.DB.prepare(
+            'SELECT leaf_bundle_json FROM entity_search WHERE fiscal_year = ? AND node_id = ? LIMIT 1'
           )
-        );
-
-        // D1 parameter limit safety: query chunks of 80 in parallel
-        const chunkPromises = [];
-        for (let i = 0; i < neighborIds.length; i += 80) {
-          const chunk = neighborIds.slice(i, i + 80);
-          const placeholders = chunk.map(() => '?').join(',');
-          chunkPromises.push(
-            env.DB.prepare(
-              `SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size,
-                      total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation,
-                      diet_member_id, house, source_pdf_name, source_pdf_url, report_uid
-               FROM graph_nodes WHERE fiscal_year = ? AND node_id IN (${placeholders})`
-            )
-              .bind(fy, ...chunk)
-              .all()
-          );
+            .bind(fy, nodeId)
+            .first<{ leaf_bundle_json?: string }>();
         }
-        const chunkResults = await Promise.all(chunkPromises);
-        const neighbors: unknown[] = chunkResults.flatMap((r) => r.results || []);
+
+        if (leafRow && leafRow.leaf_bundle_json) {
+          return jsonResponse(unpackBundleJson(leafRow.leaf_bundle_json));
+        }
 
         return jsonResponse({
-          node: nodeRow,
-          neighbors,
-          edges,
-          other_income_amount: otherIncomeAmount,
-          other_expense_amount: otherExpenseAmount,
+          node: null,
+          neighbors: [],
+          edges: [],
+          other_income_amount: 0,
+          other_expense_amount: 0,
         });
+      }
+
+      // 4. Localhost-only visual review feedback API (/api/feedback)
+      if (pathname === '/api/feedback') {
+        if (!isLocalhostRequest(request, url)) {
+          return jsonResponse(
+            { error: 'Forbidden: feedback API is restricted to localhost' },
+            403,
+            'no-store'
+          );
+        }
+
+        if (request.method === 'GET') {
+          const fy = searchParams.get('year') || 'R7';
+          const nodeId = (searchParams.get('node_id') || '').trim();
+          const reportUidParam = nullablePositiveInt(searchParams.get('report_uid'));
+          const limit = parseIntParam(searchParams.get('limit'), 50, 1, 200);
+
+          let listRes;
+          if (nodeId && reportUidParam !== null) {
+            listRes = await env.DB.prepare(
+              'SELECT feedback_id, fiscal_year, report_uid, node_id, label, node_type, issue_type, note, source_pdf_name, source_pdf_url, status, created_at, updated_at ' +
+                'FROM ocr_feedback WHERE fiscal_year = ? AND (node_id = ? OR report_uid = ?) ORDER BY feedback_id DESC LIMIT ?'
+            )
+              .bind(fy, nodeId, reportUidParam, limit)
+              .all();
+          } else if (nodeId) {
+            listRes = await env.DB.prepare(
+              'SELECT feedback_id, fiscal_year, report_uid, node_id, label, node_type, issue_type, note, source_pdf_name, source_pdf_url, status, created_at, updated_at ' +
+                'FROM ocr_feedback WHERE fiscal_year = ? AND node_id = ? ORDER BY feedback_id DESC LIMIT ?'
+            )
+              .bind(fy, nodeId, limit)
+              .all();
+          } else {
+            listRes = await env.DB.prepare(
+              'SELECT feedback_id, fiscal_year, report_uid, node_id, label, node_type, issue_type, note, source_pdf_name, source_pdf_url, status, created_at, updated_at ' +
+                'FROM ocr_feedback WHERE fiscal_year = ? ORDER BY feedback_id DESC LIMIT ?'
+            )
+              .bind(fy, limit)
+              .all();
+          }
+          const cntRow = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM ocr_feedback WHERE status = 'open'"
+          ).first<{ cnt?: number }>();
+
+          return jsonResponse(
+            { items: listRes.results || [], total_open: Number(cntRow?.cnt ?? 0) },
+            200,
+            'no-store'
+          );
+        }
+
+        if (request.method === 'POST') {
+          const body = (await request.json()) as Record<string, unknown>;
+          const fy = typeof body.fiscal_year === 'string' && body.fiscal_year.trim() ? body.fiscal_year.trim() : 'R7';
+          const nodeId = typeof body.node_id === 'string' ? body.node_id.trim() : '';
+          if (!nodeId) {
+            return jsonResponse({ error: 'node_id is required' }, 400, 'no-store');
+          }
+          const issueType = typeof body.issue_type === 'string' && ALLOWED_ISSUE_TYPES.has(body.issue_type)
+            ? body.issue_type
+            : 'other';
+          const label = typeof body.label === 'string' ? body.label.trim() : '';
+          const nodeType = typeof body.node_type === 'string' ? body.node_type.trim() : '';
+          const reportUid = nullablePositiveInt(body.report_uid);
+          const note = nullableText(body.note);
+          const srcPdfName = nullableText(body.source_pdf_name);
+          const srcPdfUrl = nullableText(body.source_pdf_url);
+
+          const ins = await env.DB.prepare(
+            'INSERT INTO ocr_feedback (fiscal_year, report_uid, node_id, label, node_type, issue_type, note, source_pdf_name, source_pdf_url) ' +
+              'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING feedback_id, fiscal_year, report_uid, node_id, label, node_type, issue_type, note, source_pdf_name, source_pdf_url, status, created_at, updated_at'
+          )
+            .bind(fy, reportUid, nodeId, label, nodeType, issueType, note, srcPdfName, srcPdfUrl)
+            .first();
+
+          return jsonResponse({ item: ins }, 201, 'no-store');
+        }
+
+        if (request.method === 'PATCH') {
+          const body = (await request.json()) as Record<string, unknown>;
+          const feedbackId = nullablePositiveInt(body.feedback_id);
+          const status = typeof body.status === 'string' ? body.status.trim() : '';
+          if (!feedbackId || !ALLOWED_FEEDBACK_STATUSES.has(status)) {
+            return jsonResponse({ error: 'Valid feedback_id and status (open|resolved) are required' }, 400, 'no-store');
+          }
+          const upd = await env.DB.prepare(
+            "UPDATE ocr_feedback SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE feedback_id = ? " +
+              'RETURNING feedback_id, fiscal_year, report_uid, node_id, label, node_type, issue_type, note, source_pdf_name, source_pdf_url, status, created_at, updated_at'
+          )
+            .bind(status, feedbackId)
+            .first();
+          if (!upd) {
+            return jsonResponse({ error: 'Not Found' }, 404, 'no-store');
+          }
+          return jsonResponse({ item: upd }, 200, 'no-store');
+        }
+
+        if (request.method === 'DELETE') {
+          const feedbackId = nullablePositiveInt(searchParams.get('id'));
+          if (!feedbackId) {
+            return jsonResponse({ error: 'Valid id query parameter is required' }, 400, 'no-store');
+          }
+          await env.DB.prepare('DELETE FROM ocr_feedback WHERE feedback_id = ?').bind(feedbackId).run();
+          return jsonResponse({ deleted: feedbackId }, 200, 'no-store');
+        }
+
+        return jsonResponse({ error: 'Method Not Allowed' }, 405, 'no-store');
       }
 
       return jsonResponse({ error: 'Not Found' }, 404);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Internal Error';
-      return jsonResponse({ error: msg }, 500);
+      return jsonResponse({ error: msg }, 500, 'no-store');
     }
   },
 };

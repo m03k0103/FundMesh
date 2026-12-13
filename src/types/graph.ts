@@ -60,14 +60,47 @@ export interface GraphEdgeRow {
   report_uid?: number;
 }
 
-export interface GraphChunkResponse {
-  fiscal_year: string;
+export interface WorldBounds {
+  min_x: number;
+  max_x: number;
+  min_y: number;
+  max_y: number;
+}
+
+export interface SpatialTileSpec {
+  key: string;
+  tx: number;
+  ty: number;
+  min_x: number;
+  max_x: number;
+  min_y: number;
+  max_y: number;
+  files: string[];
+  node_count: number;
+  edge_count: number;
+}
+
+export interface TileLevelSpec {
+  z: number;
   lod: number;
-  nodes: GraphNodeRow[];
-  edges: GraphEdgeRow[];
-  has_more_nodes: boolean;
-  has_more_edges: boolean;
-  next_offset: number;
+  cols: number;
+  rows: number;
+  max_ratio: number;
+  tiles: SpatialTileSpec[];
+}
+
+export interface TileIndexManifest {
+  fiscal_year: string;
+  bounds: WorldBounds;
+  levels: TileLevelSpec[];
+}
+
+export interface ViewportState {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  ratio: number;
 }
 
 export interface NodeNeighborsResponse {
@@ -76,6 +109,25 @@ export interface NodeNeighborsResponse {
   edges: GraphEdgeRow[];
   other_income_amount?: number;
   other_expense_amount?: number;
+}
+
+export type FeedbackIssueType = 'amount_error' | 'merge_error' | 'category_error' | 'other';
+export type FeedbackStatus = 'open' | 'resolved';
+
+export interface OcrFeedbackItem {
+  feedback_id: number;
+  fiscal_year: string;
+  report_uid: number | null;
+  node_id: string;
+  label: string;
+  node_type: string;
+  issue_type: FeedbackIssueType;
+  note: string | null;
+  source_pdf_name: string | null;
+  source_pdf_url: string | null;
+  status: FeedbackStatus;
+  created_at: string;
+  updated_at: string;
 }
 
 export type ExpenseCategoryFilter = 'all' | 'donation' | 'political' | 'operating';

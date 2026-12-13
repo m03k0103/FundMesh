@@ -14,8 +14,11 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import sys
+import time
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1224,292 +1227,273 @@ def build_graph_for_year(
     return meta, list(nodes.values()), list(edges.values())
 
 
-def write_sql_batches(
-    metas: List[Dict[str, Any]],
+def _remove_tree_safe(path: str) -> None:
+    if not os.path.exists(path):
+        return
+
+    def _onexc(_func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            _func(p)
+        except OSError:
+            pass
+
+    for attempt in range(5):
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, onerror=_onexc)
+            else:
+                os.chmod(path, stat.S_IWRITE)
+                os.remove(path)
+            return
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+def _atomic_write_text(path: str, content: str) -> int:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f'{path}.tmp'
+    with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(content)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return os.path.getsize(path)
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    return os.path.getsize(path)
+
+
+MAX_BUNDLE_EDGES = 150
+MAX_BUNDLE_BYTES = 75_000
+MAX_SQL_FILE_BYTES = 3_000_000
+PUBLIC_CORP_SEARCH_MIN_VOLUME = 100_000
+
+
+def build_compact_d1_records(
     all_nodes: List[Dict[str, Any]],
     all_edges: List[Dict[str, Any]],
+    *,
+    target: str = 'public',
+    public_corp_min_volume: int = PUBLIC_CORP_SEARCH_MIN_VOLUME,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """1日書込予算内の Compact D1 用 (entity_search, node_bundles) レコードを構築する。"""
+    vis_node_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for n in all_nodes:
+        if n.get('node_type') in ('other_income', 'other_expense'):
+            continue
+        vis_node_map[(str(n['fiscal_year']), str(n['node_id']))] = n
+
+    other_inc_by_org: Dict[Tuple[str, str], int] = defaultdict(int)
+    other_exp_by_org: Dict[Tuple[str, str], int] = defaultdict(int)
+    incident_edges: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    for e in all_edges:
+        fy = str(e['fiscal_year'])
+        src = str(e.get('source_id') or '')
+        tgt = str(e.get('target_id') or '')
+        amt = int(e.get('amount') or 0)
+        if src.endswith('#other_in'):
+            other_inc_by_org[(fy, tgt)] += amt
+        elif tgt.endswith('#other_out'):
+            other_exp_by_org[(fy, src)] += amt
+        else:
+            if (fy, src) in vis_node_map:
+                incident_edges[(fy, src)].append(e)
+            if (fy, tgt) in vis_node_map and tgt != src:
+                incident_edges[(fy, tgt)].append(e)
+
+    def _pack_bundle(fy: str, nid: str, max_edges: int = MAX_BUNDLE_EDGES) -> str:
+        n = vis_node_map[(fy, nid)]
+        node_tuple = [n[c] for c in STATIC_NODE_COLS]
+        o_in = int(other_inc_by_org.get((fy, nid), 0))
+        o_out = int(other_exp_by_org.get((fy, nid), 0))
+        inc_list = sorted(
+            incident_edges.get((fy, nid), []),
+            key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
+        )
+        top_edges = inc_list[:max_edges]
+
+        def _serialize(sub: List[Dict[str, Any]]) -> str:
+            peer_ids: List[str] = []
+            seen_peers: set[str] = {nid}
+            edge_tuples: List[List[Any]] = []
+            for e in sub:
+                edge_tuples.append([e[c] for c in STATIC_EDGE_COLS])
+                s = str(e['source_id'])
+                t = str(e['target_id'])
+                for peer_id in (s, t):
+                    if peer_id not in seen_peers and (fy, peer_id) in vis_node_map:
+                        seen_peers.add(peer_id)
+                        peer_ids.append(peer_id)
+            peer_tuples = [[vis_node_map[(fy, pid)][c] for c in STATIC_NODE_COLS] for pid in peer_ids]
+            return json.dumps([node_tuple, peer_tuples, edge_tuples, o_in, o_out], ensure_ascii=False, separators=(',', ':'))
+
+        packed = _serialize(top_edges)
+        while len(packed.encode('utf-8')) > MAX_BUNDLE_BYTES and len(top_edges) > 10:
+            next_len = max(10, int(len(top_edges) * 0.75))
+            if next_len >= len(top_edges):
+                next_len = len(top_edges) - 1
+            top_edges = top_edges[:next_len]
+            packed = _serialize(top_edges)
+        return packed
+
+    bundle_rows: List[Dict[str, Any]] = []
+    bundle_keys: set[Tuple[str, str]] = set()
+    for nk, n in sorted(
+        vis_node_map.items(),
+        key=lambda kv: (-int(kv[1].get('total_volume') or 0), kv[0][0], kv[0][1]),
+    ):
+        fy, nid = nk
+        ntype = str(n.get('node_type') or '')
+        deg = len(incident_edges.get(nk, []))
+        has_other = (nk in other_inc_by_org) or (nk in other_exp_by_org)
+        if ntype in ('party', 'politician', 'organization') or deg >= 2 or has_other:
+            bundle_keys.add(nk)
+            bundle_rows.append({
+                'fiscal_year': fy,
+                'node_id': nid,
+                'node_type': ntype,
+                'total_volume': int(n.get('total_volume') or 0),
+                'bundle_json': _pack_bundle(fy, nid, max_edges=MAX_BUNDLE_EDGES),
+            })
+
+    search_rows: List[Dict[str, Any]] = []
+    for nk, n in sorted(
+        vis_node_map.items(),
+        key=lambda kv: (-int(kv[1].get('total_volume') or 0), kv[0][0], kv[0][1]),
+    ):
+        fy, nid = nk
+        ntype = str(n.get('node_type') or '')
+        vol = int(n.get('total_volume') or 0)
+        deg = len(incident_edges.get(nk, []))
+        if target == 'public':
+            if ntype == 'individual':
+                continue
+            if ntype == 'corp' and deg < 2 and vol < public_corp_min_volume:
+                continue
+
+        leaf_json = '' if nk in bundle_keys else _pack_bundle(fy, nid, max_edges=5)
+        search_rows.append({
+            'fiscal_year': fy,
+            'neg_volume': -vol,
+            'node_id': nid,
+            'node_type': ntype,
+            'label': str(n.get('label') or ''),
+            'party_name': str(n.get('party_name') or ''),
+            'color': str(n.get('color') or '#64748B'),
+            'x': float(n.get('x') or 0.0),
+            'y': float(n.get('y') or 0.0),
+            'size': float(n.get('size') or 4.0),
+            'total_in': int(n.get('total_in') or 0),
+            'total_out': int(n.get('total_out') or 0),
+            'total_volume': vol,
+            'lod_tier': int(n.get('lod_tier') or 3),
+            'org_category': str(n.get('org_category') or ''),
+            'prefecture': str(n.get('prefecture') or ''),
+            'occupation': str(n.get('occupation') or ''),
+            'diet_member_id': str(n.get('diet_member_id') or ''),
+            'house': str(n.get('house') or ''),
+            'source_pdf_name': str(n.get('source_pdf_name') or ''),
+            'source_pdf_url': str(n.get('source_pdf_url') or ''),
+            'report_uid': int(n.get('report_uid') or 0),
+            'leaf_bundle_json': leaf_json,
+        })
+
+    return search_rows, bundle_rows
+
+
+def _meta_upsert_sql(m: Dict[str, Any]) -> str:
+    return (
+        "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
+        f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
+    )
+
+
+def _bundle_upsert_sql(b: Dict[str, Any]) -> str:
+    return (
+        "INSERT OR REPLACE INTO node_bundles (fiscal_year, node_id, bundle_json) VALUES ("
+        f"{_sql_str(b['fiscal_year'])}, {_sql_str(b['node_id'])}, {_sql_str(b['bundle_json'])});"
+    )
+
+
+def _search_upsert_sql(r: Dict[str, Any]) -> str:
+    return (
+        "INSERT OR REPLACE INTO entity_search (fiscal_year, neg_volume, node_id, node_type, label, party_name, color, x, y, size, "
+        "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid, leaf_bundle_json) VALUES ("
+        f"{_sql_str(r['fiscal_year'])}, {int(r['neg_volume'])}, {_sql_str(r['node_id'])}, {_sql_str(r['node_type'])}, {_sql_str(r['label'])}, "
+        f"{_sql_str(r['party_name'])}, {_sql_str(r['color'])}, {r['x']}, {r['y']}, {r['size']}, "
+        f"{int(r['total_in'])}, {int(r['total_out'])}, {int(r['total_volume'])}, {int(r['lod_tier'])}, "
+        f"{_sql_str(r['org_category'])}, {_sql_str(r['prefecture'])}, {_sql_str(r['occupation'])}, "
+        f"{_sql_str(r['diet_member_id'])}, {_sql_str(r['house'])}, {_sql_str(r['source_pdf_name'])}, {_sql_str(r['source_pdf_url'])}, "
+        f"{int(r.get('report_uid') or 0)}, {_sql_str(r.get('leaf_bundle_json') or '')});"
+    )
+
+
+def write_sql_batches(
+    metas: List[Dict[str, Any]],
+    search_rows: List[Dict[str, Any]],
+    bundle_rows: List[Dict[str, Any]],
     out_dir: str,
-    batch_size: int = 500,
-    mvp_write_budget: int = 88_000,
+    batch_size: int = 400,
+    max_file_bytes: int = MAX_SQL_FILE_BYTES,
 ) -> List[str]:
+    """Compact D1 (meta_years / node_bundles / entity_search) 用 SQL バッチファイルを生成する。"""
     os.makedirs(out_dir, exist_ok=True)
     for fn in os.listdir(out_dir):
-        if fn.endswith('.sql'):
+        if fn.endswith('.sql') or fn == 'batch_deltas.json':
             os.remove(os.path.join(out_dir, fn))
 
     files: List[str] = []
     idx = 0
 
-    def emit(stmts: List[str]):
+    def _emit_chunked(stmts: Sequence[str]) -> None:
         nonlocal idx
-        idx += 1
-        path = os.path.join(out_dir, f'seed_{idx:05d}.sql')
-        with open(path, 'w', encoding='utf-8', newline='\n') as f:
-            f.write('\n'.join(stmts) + '\n')
-        files.append(path)
+        cur: List[str] = []
+        cur_bytes = 0
+        for s in stmts:
+            s_bytes = len(s.encode('utf-8')) + 1
+            if cur and (len(cur) >= batch_size or cur_bytes + s_bytes > max_file_bytes):
+                idx += 1
+                path = os.path.join(out_dir, f'seed_{idx:05d}.sql')
+                _atomic_write_text(path, '\n'.join(cur) + '\n')
+                files.append(path)
+                cur = [s]
+                cur_bytes = s_bytes
+            else:
+                cur.append(s)
+                cur_bytes += s_bytes
+        if cur:
+            idx += 1
+            path = os.path.join(out_dir, f'seed_{idx:05d}.sql')
+            _atomic_write_text(path, '\n'.join(cur) + '\n')
+            files.append(path)
 
-    def _emit_nodes(rows: List[Dict[str, Any]]) -> None:
-        ordered = sorted(
-            rows,
-            key=lambda n: (-int(n.get('total_volume') or 0), str(n['fiscal_year']), str(n['node_id'])),
-        )
-        for i in range(0, len(ordered), batch_size):
-            chunk = ordered[i:i + batch_size]
-            stmts = []
-            for n in chunk:
-                stmts.append(
-                    "INSERT OR REPLACE INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
-                    "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid) VALUES ("
-                    f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
-                    f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
-                    f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
-                    f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
-                    f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])}, {int(n.get('report_uid') or 0)});"
-                )
-            emit(stmts)
+    if metas:
+        _emit_chunked([_meta_upsert_sql(m) for m in sorted(metas, key=lambda x: str(x['fiscal_year']), reverse=True)])
 
-    def _emit_edges(rows: List[Dict[str, Any]]) -> None:
-        ordered = sorted(
-            rows,
-            key=lambda e: (-int(e.get('amount') or 0), str(e['fiscal_year']), str(e['edge_id'])),
-        )
-        for i in range(0, len(ordered), batch_size):
-            chunk = ordered[i:i + batch_size]
-            stmts = []
-            for e in chunk:
-                stmts.append(
-                    "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid) VALUES ("
-                    f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
-                    f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
-                    f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])}, {int(e.get('report_uid') or 0)});"
-                )
-            emit(stmts)
-
-    # Batch 1: idempotent meta_years upsert (tables are recreated by 0001_init.sql)
-    init_stmts = []
-    for m in metas:
-        init_stmts.append(
-            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
-            f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
-        )
-    if init_stmts:
-        emit(init_stmts)
-
-    node_map: Dict[Tuple[str, str], Dict[str, Any]] = {
-        (str(n['fiscal_year']), str(n['node_id'])): n for n in all_nodes
-    }
-    edge_map: Dict[Tuple[str, str], Dict[str, Any]] = {
-        (str(e['fiscal_year']), str(e['edge_id'])): e for e in all_edges
-    }
-
-    emitted_nodes: set[Tuple[str, str]] = set()
-    emitted_edges: set[Tuple[str, str]] = set()
-
-    # Wave 0: Self-contained MVP Core (parties + politicians + diet-linked/party/top orgs + affiliations + top flows)
-    budget = max(0, int(mvp_write_budget))
-    w0_node_keys: set[Tuple[str, str]] = set()
-    w0_edge_keys: set[Tuple[str, str]] = set()
-
-    def _add_w0_node(nk: Tuple[str, str]) -> bool:
-        if nk in w0_node_keys or nk not in node_map:
-            return nk in w0_node_keys
-        if 3 * (len(w0_node_keys) + 1) + 4 * len(w0_edge_keys) > budget:
-            return False
-        w0_node_keys.add(nk)
-        return True
-
-    def _try_add_edge_to_w0(e: Dict[str, Any]) -> bool:
-        fy = str(e['fiscal_year'])
-        ek = (fy, str(e['edge_id']))
-        if ek in w0_edge_keys:
-            return True
-        sk = (fy, str(e['source_id']))
-        tk = (fy, str(e['target_id']))
-        new_n = 0
-        if sk in node_map and sk not in w0_node_keys:
-            new_n += 1
-        if tk in node_map and tk not in w0_node_keys and tk != sk:
-            new_n += 1
-        if 3 * (len(w0_node_keys) + new_n) + 4 * (len(w0_edge_keys) + 1) > budget:
-            return False
-        if sk in node_map:
-            w0_node_keys.add(sk)
-        if tk in node_map:
-            w0_node_keys.add(tk)
-        w0_edge_keys.add(ek)
-        return True
-
-    # 0-A: parties & politicians (R7 then R6)
-    base_hub_keys = sorted(
-        (nk for nk, nd in node_map.items() if nd.get('node_type') in ('party', 'politician')),
-        key=lambda nk: (0 if nk[0] == 'R7' else 1, -int(node_map[nk].get('total_volume') or 0), nk[1]),
-    )
-    for nk in base_hub_keys:
-        _add_w0_node(nk)
-
-    # Identify diet-linked organizations, party HQ/fund orgs, and top 400 R7 / top 100 R6 orgs
-    diet_linked_orgs: set[Tuple[str, str]] = set()
-    for e in all_edges:
-        if e.get('edge_type') != 'affiliation':
-            continue
-        fy = str(e['fiscal_year'])
-        src = str(e.get('source_id') or '')
-        tgt = str(e.get('target_id') or '')
-        src_type = node_map.get((fy, src), {}).get('node_type')
-        tgt_type = node_map.get((fy, tgt), {}).get('node_type')
-        if src_type == 'politician' and tgt_type == 'organization':
-            diet_linked_orgs.add((fy, tgt))
-        elif tgt_type == 'politician' and src_type == 'organization':
-            diet_linked_orgs.add((fy, src))
-
-    mvp_org_candidates: set[Tuple[str, str]] = set(diet_linked_orgs)
-    for nk, nd in node_map.items():
-        if nd.get('node_type') == 'organization' and nd.get('org_category') in ('政党', '政治資金団体'):
-            mvp_org_candidates.add(nk)
-    r7_top_orgs = sorted(
-        (nk for nk, nd in node_map.items() if nk[0] == 'R7' and nd.get('node_type') == 'organization'),
-        key=lambda nk: (-int(node_map[nk].get('total_volume') or 0), nk[1]),
-    )[:400]
-    r6_top_orgs = sorted(
-        (nk for nk, nd in node_map.items() if nk[0] == 'R6' and nd.get('node_type') == 'organization'),
-        key=lambda nk: (-int(node_map[nk].get('total_volume') or 0), nk[1]),
-    )[:100]
-    mvp_org_candidates.update(r7_top_orgs)
-    mvp_org_candidates.update(r6_top_orgs)
-
-    ordered_mvp_orgs = sorted(
-        (nk for nk in mvp_org_candidates if nk in node_map),
-        key=lambda nk: (
-            0 if nk[0] == 'R7' else 1,
-            0 if node_map[nk].get('org_category') in ('政党', '政治資金団体') else 1,
-            0 if nk in diet_linked_orgs else 1,
-            -int(node_map[nk].get('total_volume') or 0),
-            nk[1],
+    ordered_bundles = sorted(
+        bundle_rows,
+        key=lambda b: (
+            0 if b.get('node_type') in ('party', 'politician', 'organization') else 1,
+            -int(b.get('total_volume') or 0),
+            str(b['fiscal_year']),
+            str(b['node_id']),
         ),
     )
-    for nk in ordered_mvp_orgs:
-        _add_w0_node(nk)
+    if ordered_bundles:
+        _emit_chunked([_bundle_upsert_sql(b) for b in ordered_bundles])
 
-    # Add affiliation edges between Wave 0 nodes
-    aff_edges = sorted(
-        (
-            e for e in all_edges
-            if e.get('edge_type') == 'affiliation'
-            and (str(e['fiscal_year']), str(e['source_id'])) in w0_node_keys
-            and (str(e['fiscal_year']), str(e['target_id'])) in w0_node_keys
-        ),
-        key=lambda e: (0 if str(e['fiscal_year']) == 'R7' else 1, -int(e.get('amount') or 0), str(e['edge_id'])),
+    ordered_search = sorted(
+        search_rows,
+        key=lambda r: (str(r['fiscal_year']), int(r['neg_volume']), str(r['node_id'])),
     )
-    for e in aff_edges:
-        _try_add_edge_to_w0(e)
-
-    # 0-B: Incident fund-flow & #other_in/#other_out edges for MVP orgs
-    incident_by_org: Dict[Tuple[str, str], List[Tuple[int, int, str, Dict[str, Any]]]] = defaultdict(list)
-    for e in all_edges:
-        if e.get('edge_type') == 'affiliation':
-            continue
-        fy = str(e['fiscal_year'])
-        src = str(e.get('source_id') or '')
-        tgt = str(e.get('target_id') or '')
-        amt = int(e.get('amount') or 0)
-        eid = str(e['edge_id'])
-        if src.endswith('#other_in'):
-            ok = (fy, src.split('#', 1)[0])
-            if ok in w0_node_keys:
-                incident_by_org[ok].append((0, -amt, eid, e))
-        elif tgt.endswith('#other_out'):
-            ok = (fy, tgt.split('#', 1)[0])
-            if ok in w0_node_keys:
-                incident_by_org[ok].append((0, -amt, eid, e))
-        else:
-            if (fy, src) in w0_node_keys:
-                incident_by_org[(fy, src)].append((1, -amt, eid, e))
-            if (fy, tgt) in w0_node_keys and tgt != src:
-                incident_by_org[(fy, tgt)].append((1, -amt, eid, e))
-
-    org_edge_queues: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    max_q_len = 0
-    for ok in ordered_mvp_orgs:
-        if ok not in w0_node_keys:
-            continue
-        items = incident_by_org.get(ok)
-        if not items:
-            continue
-        items.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
-        org_edge_queues[ok] = [tup[3] for tup in items]
-        if len(items) > max_q_len:
-            max_q_len = len(items)
-
-    # Give top 250 MVP orgs their first 15 flows/#other_*, then round-robin to fill Wave 0 budget
-    active_mvp_orgs = [ok for ok in ordered_mvp_orgs if ok in org_edge_queues]
-    for ok in active_mvp_orgs[:250]:
-        for e in org_edge_queues[ok][:15]:
-            _try_add_edge_to_w0(e)
-
-    if active_mvp_orgs and max_q_len > 0:
-        for r_idx in range(max_q_len):
-            added_any = False
-            budget_full = False
-            for ok in active_mvp_orgs:
-                q = org_edge_queues[ok]
-                if r_idx < len(q):
-                    if _try_add_edge_to_w0(q[r_idx]):
-                        added_any = True
-                    elif 3 * len(w0_node_keys) + 4 * len(w0_edge_keys) + 4 > budget:
-                        budget_full = True
-                        break
-            if budget_full or not added_any:
-                break
-
-    if w0_node_keys:
-        _emit_nodes([node_map[nk] for nk in w0_node_keys])
-        emitted_nodes.update(w0_node_keys)
-    if w0_edge_keys:
-        _emit_edges([edge_map[ek] for ek in w0_edge_keys])
-        emitted_edges.update(w0_edge_keys)
-
-    # Waves 1..3: Interleave remaining edges in 2,500-edge slices with their endpoint nodes
-    def _rem_edge_priority(e: Dict[str, Any]) -> Tuple[int, int, str, str]:
-        lod = int(e.get('lod_tier') or 3)
-        fy = str(e['fiscal_year'])
-        src = str(e.get('source_id') or '')
-        tgt = str(e.get('target_id') or '')
-        if lod == 1 or fy == 'R6' or src.endswith('#other_in') or tgt.endswith('#other_out'):
-            wave = 0
-        elif lod == 2:
-            wave = 1
-        else:
-            wave = 2
-        return (wave, -int(e.get('amount') or 0), fy, str(e['edge_id']))
-
-    remaining_edges = sorted(
-        (edge_map[ek] for ek in edge_map if ek not in emitted_edges),
-        key=_rem_edge_priority,
-    )
-    edge_slice_size = 2500
-    for i in range(0, len(remaining_edges), edge_slice_size):
-        eslice = remaining_edges[i:i + edge_slice_size]
-        needed_nodes: List[Dict[str, Any]] = []
-        for e in eslice:
-            fy = str(e['fiscal_year'])
-            for nid_col in ('source_id', 'target_id'):
-                nk = (fy, str(e[nid_col]))
-                if nk in node_map and nk not in emitted_nodes:
-                    emitted_nodes.add(nk)
-                    needed_nodes.append(node_map[nk])
-        if needed_nodes:
-            _emit_nodes(needed_nodes)
-        _emit_edges(eslice)
-        for e in eslice:
-            emitted_edges.add((str(e['fiscal_year']), str(e['edge_id'])))
-
-    remaining_isolated = [node_map[nk] for nk in node_map if nk not in emitted_nodes]
-    if remaining_isolated:
-        _emit_nodes(remaining_isolated)
-        emitted_nodes.update((str(n['fiscal_year']), str(n['node_id'])) for n in remaining_isolated)
-
-    assert len(emitted_nodes) == len(all_nodes), f'Node mismatch: {len(emitted_nodes)} != {len(all_nodes)}'
-    assert len(emitted_edges) == len(all_edges), f'Edge mismatch: {len(emitted_edges)} != {len(all_edges)}'
+    if ordered_search:
+        _emit_chunked([_search_upsert_sql(r) for r in ordered_search])
 
     return files
 
@@ -1517,98 +1501,92 @@ def write_sql_batches(
 def write_diff_sql_batches(
     diff_plan: Dict[str, Any],
     out_dir: str,
-    batch_size: int = 500,
+    batch_size: int = 400,
+    max_file_bytes: int = MAX_SQL_FILE_BYTES,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
-    """差分計画 (UPSERT/DELETE) から SQL バッチとバッチごとのハッシュ台帳デルタを出力する。"""
+    """Compact D1 差分計画 (UPSERT/DELETE) から SQL バッチとバッチ別台帳デルタを出力する。"""
     os.makedirs(out_dir, exist_ok=True)
     for fn in os.listdir(out_dir):
         if fn.endswith('.sql') or fn == 'batch_deltas.json':
             os.remove(os.path.join(out_dir, fn))
 
-    files: List[str] = []
-    batch_deltas: Dict[str, Dict[str, Any]] = {}
-    idx = 0
-
-    def _emit_ops(ops: List[Tuple[str, Dict[str, Any]]]) -> None:
-        nonlocal idx
-        for i in range(0, len(ops), batch_size):
-            chunk = ops[i:i + batch_size]
-            idx += 1
-            fn = f'seed_{idx:05d}.sql'
-            path = os.path.join(out_dir, fn)
-            stmts: List[str] = []
-            delta: Dict[str, Any] = {
-                'delete_edges': [],
-                'delete_nodes': [],
-                'upsert_nodes': [],
-                'upsert_edges': [],
-                'delete_years': [],
-                'upsert_metas': [],
-            }
-            for sql, info in chunk:
-                stmts.append(sql)
-                for k, v in info.items():
-                    delta[k].append(v)
-            tmp_path = f'{path}.tmp'
-            with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
-                f.write('\n'.join(stmts) + '\n')
-            os.replace(tmp_path, path)
-            files.append(path)
-            batch_deltas[fn] = delta
-
     ordered_ops: List[Tuple[str, Dict[str, Any]]] = []
 
-    # 1. Delete eliminated / orphaned edges before node deletion
-    for fy, eid in diff_plan.get('delete_edge_keys', []):
+    for fy, nid in diff_plan.get('delete_bundle_keys', []):
         ordered_ops.append((
-            f"DELETE FROM graph_edges WHERE fiscal_year = {_sql_str(fy)} AND edge_id = {_sql_str(eid)};",
-            {'delete_edges': [fy, eid]},
+            f"DELETE FROM node_bundles WHERE fiscal_year = {_sql_str(fy)} AND node_id = {_sql_str(nid)};",
+            {'delete_bundles': [fy, nid]},
         ))
 
-    # 2. Delete eliminated / merged-away nodes
-    for fy, nid in diff_plan.get('delete_node_keys', []):
+    for fy, neg_vol, nid in diff_plan.get('delete_search_keys', []):
         ordered_ops.append((
-            f"DELETE FROM graph_nodes WHERE fiscal_year = {_sql_str(fy)} AND node_id = {_sql_str(nid)};",
-            {'delete_nodes': [fy, nid]},
+            f"DELETE FROM entity_search WHERE fiscal_year = {_sql_str(fy)} AND neg_volume = {int(neg_vol)} AND node_id = {_sql_str(nid)};",
+            {'delete_search': [fy, int(neg_vol), nid]},
         ))
 
-    # 3. Upsert new / changed nodes before incident edges
-    for n, h in diff_plan.get('upsert_nodes', []):
-        sql = (
-            "INSERT OR REPLACE INTO graph_nodes (fiscal_year, node_id, node_type, label, party_name, color, x, y, size, "
-            "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid) VALUES ("
-            f"{_sql_str(n['fiscal_year'])}, {_sql_str(n['node_id'])}, {_sql_str(n['node_type'])}, {_sql_str(n['label'])}, "
-            f"{_sql_str(n['party_name'])}, {_sql_str(n['color'])}, {n['x']}, {n['y']}, {n['size']}, "
-            f"{n['total_in']}, {n['total_out']}, {n['total_volume']}, {n['lod_tier']}, "
-            f"{_sql_str(n['org_category'])}, {_sql_str(n['prefecture'])}, {_sql_str(n['occupation'])}, "
-            f"{_sql_str(n['diet_member_id'])}, {_sql_str(n['house'])}, {_sql_str(n['source_pdf_name'])}, {_sql_str(n['source_pdf_url'])}, {int(n.get('report_uid') or 0)});"
-        )
-        ordered_ops.append((sql, {'upsert_nodes': [str(n['fiscal_year']), str(n['node_id']), h]}))
+    for b, h in diff_plan.get('upsert_bundles', []):
+        ordered_ops.append((
+            _bundle_upsert_sql(b),
+            {'upsert_bundles': [str(b['fiscal_year']), str(b['node_id']), h]},
+        ))
 
-    # 4. Upsert new / changed edges
-    for e, h in diff_plan.get('upsert_edges', []):
-        sql = (
-            "INSERT OR REPLACE INTO graph_edges (fiscal_year, edge_id, source_id, target_id, edge_type, amount, tx_count, lod_tier, category, source_pdf_name, source_pdf_url, report_uid) VALUES ("
-            f"{_sql_str(e['fiscal_year'])}, {_sql_str(e['edge_id'])}, {_sql_str(e['source_id'])}, {_sql_str(e['target_id'])}, "
-            f"{_sql_str(e['edge_type'])}, {e['amount']}, {e['tx_count']}, {e['lod_tier']}, "
-            f"{_sql_str(e['category'])}, {_sql_str(e['source_pdf_name'])}, {_sql_str(e['source_pdf_url'])}, {int(e.get('report_uid') or 0)});"
-        )
-        ordered_ops.append((sql, {'upsert_edges': [str(e['fiscal_year']), str(e['edge_id']), h]}))
+    for r, h in diff_plan.get('upsert_search', []):
+        ordered_ops.append((
+            _search_upsert_sql(r),
+            {'upsert_search': [str(r['fiscal_year']), int(r['neg_volume']), str(r['node_id']), h]},
+        ))
 
-    # 5. Delete / upsert meta_years
     for fy in diff_plan.get('delete_years', []):
         ordered_ops.append((
             f"DELETE FROM meta_years WHERE fiscal_year = {_sql_str(fy)};",
             {'delete_years': fy},
         ))
-    for m, h in diff_plan.get('upsert_metas', []):
-        sql = (
-            "INSERT OR REPLACE INTO meta_years (fiscal_year, label, org_count, node_count, edge_count, total_income, total_expense) VALUES ("
-            f"{_sql_str(m['fiscal_year'])}, {_sql_str(m['label'])}, {m['org_count']}, {m['node_count']}, {m['edge_count']}, {m['total_income']}, {m['total_expense']});"
-        )
-        ordered_ops.append((sql, {'upsert_metas': [str(m['fiscal_year']), h]}))
 
-    _emit_ops(ordered_ops)
+    for m, h in diff_plan.get('upsert_metas', []):
+        ordered_ops.append((
+            _meta_upsert_sql(m),
+            {'upsert_metas': [str(m['fiscal_year']), h]},
+        ))
+
+    files: List[str] = []
+    batch_deltas: Dict[str, Dict[str, Any]] = {}
+    idx = 0
+
+    def _flush(chunk: List[Tuple[str, Dict[str, Any]]]) -> None:
+        nonlocal idx
+        idx += 1
+        fn = f'seed_{idx:05d}.sql'
+        path = os.path.join(out_dir, fn)
+        stmts: List[str] = []
+        delta: Dict[str, Any] = {
+            'delete_bundles': [],
+            'delete_search': [],
+            'upsert_bundles': [],
+            'upsert_search': [],
+            'delete_years': [],
+            'upsert_metas': [],
+        }
+        for sql, info in chunk:
+            stmts.append(sql)
+            for k, v in info.items():
+                delta[k].append(v)
+        _atomic_write_text(path, '\n'.join(stmts) + '\n')
+        files.append(path)
+        batch_deltas[fn] = delta
+
+    cur: List[Tuple[str, Dict[str, Any]]] = []
+    cur_bytes = 0
+    for op in ordered_ops:
+        s_bytes = len(op[0].encode('utf-8')) + 1
+        if cur and (len(cur) >= batch_size or cur_bytes + s_bytes > max_file_bytes):
+            _flush(cur)
+            cur = [op]
+            cur_bytes = s_bytes
+        else:
+            cur.append(op)
+            cur_bytes += s_bytes
+    if cur:
+        _flush(cur)
 
     deltas_path = os.path.join(out_dir, 'batch_deltas.json')
     _atomic_write_json(deltas_path, batch_deltas)
@@ -1699,13 +1677,27 @@ def _split_rows_by_utf8_budget(rows: Sequence[Any], row_budget: int) -> List[Lis
     return chunks
 
 
+TILE_LEVEL_SPECS: List[Tuple[int, int, int, int, float]] = [
+    # (z, lod_tier, cols, rows, max_ratio)
+    (1, 2, 4, 8, 0.28),
+    (2, 3, 8, 24, 0.075),
+]
+
+
 def _atomic_write_json(path: str, payload: Any) -> int:
     """UTF-8 JSONを一時ファイル経由でアトミックに書き出し、ファイルサイズ(bytes)を返す。"""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp_path = f'{path}.tmp'
     with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
         json.dump(payload, f, ensure_ascii=False, separators=(',', ':'))
-    os.replace(tmp_path, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return os.path.getsize(path)
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
     return os.path.getsize(path)
 
 
@@ -1718,25 +1710,79 @@ def write_static_snapshots(
     anonymize_individuals: bool,
     max_chunk_bytes: int = DEFAULT_MAX_STATIC_CHUNK_BYTES,
 ) -> List[str]:
-    """Workers Static Assets 配信用のコンパクト JSON スナップショット群を出力する。"""
+    """Workers Static Assets 配信用の overview + 空間タイル JSON 群を出力する。"""
     os.makedirs(static_dir, exist_ok=True)
     for fn in os.listdir(static_dir):
-        if fn.endswith('.json') or fn.endswith('.json.tmp'):
-            os.remove(os.path.join(static_dir, fn))
+        if fn.endswith('.json') or fn.endswith('.json.tmp') or fn == 'tiles':
+            _remove_tree_safe(os.path.join(static_dir, fn))
 
     written_files: List[Dict[str, Any]] = []
     written_paths: List[str] = []
 
-    def emit_json(filename: str, payload: Any) -> None:
-        out_path = os.path.join(static_dir, filename)
+    def emit_json(rel_name: str, payload: Any) -> None:
+        out_path = os.path.join(static_dir, *rel_name.split('/'))
         size_bytes = _atomic_write_json(out_path, payload)
         if size_bytes >= CLOUDFLARE_MAX_ASSET_BYTES:
             raise RuntimeError(
-                f'[FAIL-FAST] Static asset {filename} is {size_bytes:,} bytes '
+                f'[FAIL-FAST] Static asset {rel_name} is {size_bytes:,} bytes '
                 f'(>= {CLOUDFLARE_MAX_ASSET_BYTES:,} bytes Cloudflare limit)'
             )
-        written_files.append({'name': filename, 'bytes': size_bytes})
+        written_files.append({'name': rel_name, 'bytes': size_bytes})
         written_paths.append(out_path)
+
+    def _emit_compact_graph_asset(
+        rel_base: str,
+        fy: str,
+        lod_val: int,
+        g_nodes: List[Dict[str, Any]],
+        g_edges: List[Dict[str, Any]],
+    ) -> List[str]:
+        """1つのグラフJSONが max_chunk_bytes 超の場合は分割出力し、生成された相対ファイル名リストを返す。"""
+        node_tuples = [[n[c] for c in STATIC_NODE_COLS] for n in g_nodes]
+        edge_tuples = [[e[c] for c in STATIC_EDGE_COLS] for e in g_edges]
+        full_graph = {
+            'fiscal_year': fy,
+            'lod': lod_val,
+            'node_cols': STATIC_NODE_COLS,
+            'nodes': node_tuples,
+            'edge_cols': STATIC_EDGE_COLS,
+            'edges': edge_tuples,
+        }
+        if _json_utf8_bytes(full_graph) <= max_chunk_bytes:
+            rel_fn = f'{rel_base}.json'
+            emit_json(rel_fn, full_graph)
+            return [rel_fn]
+
+        graph_overhead = _json_utf8_bytes({
+            'fiscal_year': fy,
+            'lod': lod_val,
+            'node_cols': STATIC_NODE_COLS,
+            'nodes': [],
+            'edge_cols': STATIC_EDGE_COLS,
+            'edges': [],
+        })
+        row_budget = max(1, max_chunk_bytes - graph_overhead)
+        node_chunks = _split_rows_by_utf8_budget(node_tuples, row_budget)
+        edge_chunks = _split_rows_by_utf8_budget(edge_tuples, row_budget)
+        part_specs: List[Tuple[List[Any], List[Any]]] = (
+            [(nc, []) for nc in node_chunks] + [([], ec) for ec in edge_chunks]
+        )
+        part_filenames: List[str] = []
+        for idx, (pn, pe) in enumerate(part_specs, start=1):
+            p_name = f'{rel_base}_p{idx}.json'
+            emit_json(
+                p_name,
+                {
+                    'fiscal_year': fy,
+                    'lod': lod_val,
+                    'node_cols': STATIC_NODE_COLS,
+                    'nodes': pn,
+                    'edge_cols': STATIC_EDGE_COLS,
+                    'edges': pe,
+                },
+            )
+            part_filenames.append(p_name)
+        return part_filenames
 
     # 1. meta.json (GET /api/meta 互換)
     years_sorted = sorted(metas, key=lambda m: str(m['fiscal_year']), reverse=True)
@@ -1766,7 +1812,6 @@ def write_static_snapshots(
     ]
     emit_json('meta.json', {'years': years_sorted, 'parties': parties_list})
 
-    # Group by fiscal_year, excluding other_income / other_expense (CR-FM-08)
     nodes_by_fy: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for n in all_nodes:
         if n.get('node_type') in ('other_income', 'other_expense'):
@@ -1781,110 +1826,146 @@ def write_static_snapshots(
             continue
         edges_by_fy[str(e['fiscal_year'])].append(e)
 
-    # 2. Per-year Tier 1 / Tier 2 graph snapshots + all-node search index
+    # 2. Per-year overview_{fy}.json (Tier 1) + spatial tiles_{fy}_index.json & tiles/{fy}/{z}/{tx}_{ty}.json
     for m in years_sorted:
         fy = str(m['fiscal_year'])
         fy_nodes = nodes_by_fy.get(fy, [])
         fy_edges = edges_by_fy.get(fy, [])
+        fy_node_map: Dict[str, Dict[str, Any]] = {str(n['node_id']): n for n in fy_nodes}
 
-        for lod in (1, 2):
-            tier_nodes = sorted(
-                (n for n in fy_nodes if int(n.get('lod_tier') or 3) == lod),
-                key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
-            )
-            tier_edges = sorted(
-                (e for e in fy_edges if int(e.get('lod_tier') or 3) == lod),
-                key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
-            )
-            node_tuples = [[n[c] for c in STATIC_NODE_COLS] for n in tier_nodes]
-            edge_tuples = [[e[c] for c in STATIC_EDGE_COLS] for e in tier_edges]
-            full_graph = {
-                'fiscal_year': fy,
-                'lod': lod,
-                'node_cols': STATIC_NODE_COLS,
-                'nodes': node_tuples,
-                'edge_cols': STATIC_EDGE_COLS,
-                'edges': edge_tuples,
-            }
-            if _json_utf8_bytes(full_graph) <= max_chunk_bytes:
-                emit_json(f'graph_{fy}_t{lod}.json', full_graph)
-            else:
-                graph_overhead = _json_utf8_bytes({
-                    'fiscal_year': fy,
-                    'lod': lod,
-                    'node_cols': STATIC_NODE_COLS,
-                    'nodes': [],
-                    'edge_cols': STATIC_EDGE_COLS,
-                    'edges': [],
-                })
-                row_budget = max(1, max_chunk_bytes - graph_overhead)
-                node_chunks = _split_rows_by_utf8_budget(node_tuples, row_budget)
-                edge_chunks = _split_rows_by_utf8_budget(edge_tuples, row_budget)
-                part_specs: List[Tuple[List[Any], List[Any]]] = (
-                    [(nc, []) for nc in node_chunks] + [([], ec) for ec in edge_chunks]
-                )
-                part_filenames: List[str] = []
-                for idx, (pn, pe) in enumerate(part_specs, start=1):
-                    p_name = f'graph_{fy}_t{lod}_p{idx}.json'
-                    emit_json(
-                        p_name,
-                        {
-                            'fiscal_year': fy,
-                            'lod': lod,
-                            'node_cols': STATIC_NODE_COLS,
-                            'nodes': pn,
-                            'edge_cols': STATIC_EDGE_COLS,
-                            'edges': pe,
-                        },
-                    )
-                    part_filenames.append(p_name)
-                emit_json(
-                    f'graph_{fy}_t{lod}.json',
-                    {
-                        'fiscal_year': fy,
-                        'lod': lod,
-                        'chunks': part_filenames,
-                    },
-                )
+        if fy_nodes:
+            min_x = min(float(n['x']) - float(n['size']) for n in fy_nodes)
+            max_x = max(float(n['x']) + float(n['size']) for n in fy_nodes)
+            min_y = min(float(n['y']) - float(n['size']) for n in fy_nodes)
+            max_y = max(float(n['y']) + float(n['size']) for n in fy_nodes)
+        else:
+            min_x, max_x, min_y, max_y = -1000.0, 1000.0, -1000.0, 1000.0
+        if max_x <= min_x:
+            max_x = min_x + 1.0
+        if max_y <= min_y:
+            max_y = min_y + 1.0
+        bounds = {
+            'min_x': round(min_x, 2),
+            'max_x': round(max_x, 2),
+            'min_y': round(min_y, 2),
+            'max_y': round(max_y, 2),
+        }
 
-        all_sorted_nodes = sorted(
-            fy_nodes,
+        # 2-A. overview_{fy}.json (lod_tier == 1)
+        ov_nodes = sorted(
+            (n for n in fy_nodes if int(n.get('lod_tier') or 3) == 1),
             key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
         )
-        search_tuples = [[n[c] for c in STATIC_SEARCH_COLS] for n in all_sorted_nodes]
-        full_search = {
-            'fiscal_year': fy,
-            'cols': STATIC_SEARCH_COLS,
-            'rows': search_tuples,
-        }
-        if _json_utf8_bytes(full_search) <= max_chunk_bytes:
-            emit_json(f'search_{fy}_all.json', full_search)
-        else:
-            search_overhead = _json_utf8_bytes({
-                'fiscal_year': fy,
-                'cols': STATIC_SEARCH_COLS,
-                'rows': [],
-            })
-            row_chunks = _split_rows_by_utf8_budget(search_tuples, max(1, max_chunk_bytes - search_overhead))
-            part_filenames = []
-            for idx, pr in enumerate(row_chunks, start=1):
-                p_name = f'search_{fy}_all_p{idx}.json'
-                emit_json(
-                    p_name,
-                    {
-                        'fiscal_year': fy,
-                        'cols': STATIC_SEARCH_COLS,
-                        'rows': pr,
-                    },
+        ov_edges = sorted(
+            (e for e in fy_edges if int(e.get('lod_tier') or 3) == 1),
+            key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
+        )
+        ov_parts = _emit_compact_graph_asset(f'overview_{fy}', fy, 1, ov_nodes, ov_edges)
+        if len(ov_parts) > 1:
+            emit_json(f'overview_{fy}.json', {'fiscal_year': fy, 'lod': 1, 'chunks': ov_parts})
+
+        # 2-B. Spatial tiles (z=1: Tier 2 4x4, z=2: Tier 3 8x8)
+        levels_meta: List[Dict[str, Any]] = []
+        span_x = bounds['max_x'] - bounds['min_x']
+        span_y = bounds['max_y'] - bounds['min_y']
+
+        for z, target_lod, cols, rows, max_ratio in TILE_LEVEL_SPECS:
+            cell_w = span_x / cols
+            cell_h = span_y / rows
+
+            def _cell_of(nid: str) -> Optional[Tuple[int, int]]:
+                nd = fy_node_map.get(nid)
+                if nd is None:
+                    return None
+                tx = min(cols - 1, max(0, int((float(nd['x']) - bounds['min_x']) / span_x * cols)))
+                ty = min(rows - 1, max(0, int((float(nd['y']) - bounds['min_y']) / span_y * rows)))
+                return (tx, ty)
+
+            tile_primary_ids: Dict[Tuple[int, int], set[str]] = defaultdict(set)
+            for n in fy_nodes:
+                if int(n.get('lod_tier') or 3) == target_lod:
+                    cid = _cell_of(str(n['node_id']))
+                    if cid is not None:
+                        tile_primary_ids[cid].add(str(n['node_id']))
+
+            tile_edges_map: Dict[Tuple[int, int], Dict[str, Dict[str, Any]]] = defaultdict(dict)
+            for e in fy_edges:
+                if int(e.get('lod_tier') or 3) != target_lod:
+                    continue
+                src = str(e['source_id'])
+                tgt = str(e['target_id'])
+                eid = str(e['edge_id'])
+                src_nd = fy_node_map.get(src)
+                tgt_nd = fy_node_map.get(tgt)
+                attached = False
+                if src_nd is not None and int(src_nd.get('lod_tier') or 3) == target_lod:
+                    c_src = _cell_of(src)
+                    if c_src is not None:
+                        tile_edges_map[c_src][eid] = e
+                        attached = True
+                if tgt_nd is not None and int(tgt_nd.get('lod_tier') or 3) == target_lod:
+                    c_tgt = _cell_of(tgt)
+                    if c_tgt is not None:
+                        tile_edges_map[c_tgt][eid] = e
+                        attached = True
+                if not attached:
+                    c_fb = _cell_of(src) or _cell_of(tgt)
+                    if c_fb is not None:
+                        tile_edges_map[c_fb][eid] = e
+
+            all_tile_keys = sorted(set(tile_primary_ids.keys()) | set(tile_edges_map.keys()))
+            level_tiles: List[Dict[str, Any]] = []
+            for tx, ty in all_tile_keys:
+                nids = set(tile_primary_ids.get((tx, ty), set()))
+                t_edges = sorted(
+                    tile_edges_map.get((tx, ty), {}).values(),
+                    key=lambda e: (-int(e.get('amount') or 0), str(e['edge_id'])),
                 )
-                part_filenames.append(p_name)
-            emit_json(
-                f'search_{fy}_all.json',
-                {
-                    'fiscal_year': fy,
-                    'chunks': part_filenames,
-                },
-            )
+                # Self-contained tile anchors: include non-Tier-1 endpoints so cross-tile edges always draw
+                for e in t_edges:
+                    for ep in (str(e['source_id']), str(e['target_id'])):
+                        ep_nd = fy_node_map.get(ep)
+                        if ep_nd is not None and int(ep_nd.get('lod_tier') or 3) != 1:
+                            nids.add(ep)
+                t_nodes = sorted(
+                    (fy_node_map[nid] for nid in nids if nid in fy_node_map),
+                    key=lambda n: (-int(n.get('total_volume') or 0), str(n['node_id'])),
+                )
+                if not t_nodes and not t_edges:
+                    continue
+
+                rel_base = f'tiles/{fy}/{z}/{tx}_{ty}'
+                t_files = _emit_compact_graph_asset(rel_base, fy, target_lod, t_nodes, t_edges)
+                level_tiles.append({
+                    'key': f'{z}:{tx}_{ty}',
+                    'tx': tx,
+                    'ty': ty,
+                    'min_x': round(bounds['min_x'] + tx * cell_w, 2),
+                    'max_x': round(bounds['min_x'] + (tx + 1) * cell_w, 2),
+                    'min_y': round(bounds['min_y'] + ty * cell_h, 2),
+                    'max_y': round(bounds['min_y'] + (ty + 1) * cell_h, 2),
+                    'files': t_files,
+                    'node_count': len(t_nodes),
+                    'edge_count': len(t_edges),
+                })
+
+            levels_meta.append({
+                'z': z,
+                'lod': target_lod,
+                'cols': cols,
+                'rows': rows,
+                'max_ratio': max_ratio,
+                'tiles': level_tiles,
+            })
+
+        emit_json(
+            f'tiles_{fy}_index.json',
+            {
+                'fiscal_year': fy,
+                'bounds': bounds,
+                'levels': levels_meta,
+            },
+        )
 
     # 3. manifest.json
     emit_json(
@@ -1892,6 +1973,7 @@ def write_static_snapshots(
         {
             'target': target,
             'anonymize_individuals': anonymize_individuals,
+            'architecture': 'hybrid-tiles-compact-d1',
             'years': [str(m['fiscal_year']) for m in years_sorted],
             'files': written_files,
         },
@@ -1955,60 +2037,72 @@ def main():
 
     sql_count = 0
     if not args.static_only:
+        search_rows, bundle_rows = build_compact_d1_records(
+            all_nodes,
+            all_edges,
+            target=args.target,
+        )
         manifest_payload: Dict[str, Any]
         if args.diff:
             diff_plan = d1_ledger.compute_diff(
                 ledger_path,
                 metas,
-                all_nodes,
-                all_edges,
+                search_rows,
+                bundle_rows,
                 redirects=redirects,
             )
             files, _deltas = write_diff_sql_batches(diff_plan, out_dir)
             sql_count = len(files)
             summary = diff_plan['summary']
             print(
-                f'[DIFF] upsert_nodes={summary["upsert_nodes"]:,}, delete_nodes={summary["delete_nodes"]:,} '
-                f'(redirects={summary["redirect_deleted_nodes"]:,}), upsert_edges={summary["upsert_edges"]:,}, '
-                f'delete_edges={summary["delete_edges"]:,}, upsert_metas={summary["upsert_metas"]:,}, batches={sql_count}'
+                f'[DIFF] upsert_bundles={summary["upsert_bundles"]:,}, delete_bundles={summary["delete_bundles"]:,}, '
+                f'upsert_search={summary["upsert_search"]:,}, delete_search={summary["delete_search"]:,} '
+                f'(redirects={summary["redirect_deleted_nodes"]:,}), upsert_metas={summary["upsert_metas"]:,}, batches={sql_count}'
             )
             manifest_payload = {
                 'mode': 'diff',
+                'schema_version': 'compact-v2',
                 'target': args.target,
                 'anonymize_individuals': anonymize_individuals,
                 'years': [m['fiscal_year'] for m in metas],
-                'total_nodes': len(all_nodes),
-                'total_edges': len(all_edges),
+                'search_count': len(search_rows),
+                'bundle_count': len(bundle_rows),
                 'batch_count': sql_count,
-                'batch_size': 500,
+                'batch_size': 400,
                 'diff_summary': summary,
             }
         else:
-            files = write_sql_batches(metas, all_nodes, all_edges, out_dir)
+            files = write_sql_batches(metas, search_rows, bundle_rows, out_dir)
             sql_count = len(files)
             ledger_target_path = os.path.join(out_dir, 'ledger_target.sqlite')
             d1_ledger.write_full_ledger_snapshot(
                 ledger_target_path,
                 metas,
-                all_nodes,
-                all_edges,
+                search_rows,
+                bundle_rows,
                 target=args.target,
             )
             manifest_payload = {
                 'mode': 'full',
+                'schema_version': 'compact-v2',
                 'target': args.target,
                 'anonymize_individuals': anonymize_individuals,
                 'years': [m['fiscal_year'] for m in metas],
-                'total_nodes': len(all_nodes),
-                'total_edges': len(all_edges),
+                'search_count': len(search_rows),
+                'bundle_count': len(bundle_rows),
+                'total_rows_written_est': len(metas) + len(search_rows) + len(bundle_rows),
                 'batch_count': sql_count,
-                'batch_size': 500,
+                'batch_size': 400,
             }
         manifest_path = os.path.join(out_dir, 'manifest.json')
         tmp_manifest = f'{manifest_path}.tmp'
         with open(tmp_manifest, 'w', encoding='utf-8') as f:
             json.dump(manifest_payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp_manifest, manifest_path)
+        print(
+            f'[D1][{args.target}] entity_search={len(search_rows):,}, node_bundles={len(bundle_rows):,}, '
+            f'est_writes={len(metas) + len(search_rows) + len(bundle_rows):,}, batches={sql_count}'
+        )
 
     static_files = write_static_snapshots(
         metas,

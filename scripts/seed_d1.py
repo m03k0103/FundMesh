@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D1 (local / remote) へマイグレーションおよび seed_*.sql を日次書込上限内で分割適用するヘルパー。"""
+"""D1 (local / remote) へマイグレーションおよび seed_*.sql を適用するヘルパー (Compact D1 対応)。"""
 
 import argparse
 import glob
@@ -7,8 +7,10 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -31,7 +33,7 @@ import d1_ledger
 
 BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 DEFAULT_REMOTE_MAX_WRITES = 95_000  # D1 Free プラン日次上限 100,000 rows_written に対する安全予算
-DEFAULT_MULT_NODES = 3.0
+DEFAULT_MULT_NODES = 1.0  # Compact D1 (WITHOUT ROWID・副次インデックス 0 本)
 
 _BATCH_NUM_RE = re.compile(r'(\d+)')
 _QUOTA_ERR_RE = re.compile(
@@ -47,7 +49,7 @@ def verify_remote_safe(batches_dir: str) -> None:
     if not os.path.exists(manifest_path):
         print(
             f'[ERROR] Refusing --remote seed: manifest.json not found in {batches_dir}. '
-            'Run "npm run sync:giin:public" first.',
+            'Run "npm run sync:giin" first.',
             file=sys.stderr,
         )
         sys.exit(1)
@@ -73,21 +75,28 @@ def atomic_write_json(path: str, payload: Any) -> None:
     tmp_path = f'{path}.tmp'
     with open(tmp_path, 'w', encoding='utf-8', newline='\n') as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except OSError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
 
 
 def count_sql_statements(sql_path: str) -> Dict[str, int]:
     """SQL バッチ内のテーブル別 INSERT / DELETE 行数を集計する。"""
-    counts = {'meta': 0, 'nodes': 0, 'edges': 0, 'other': 0}
+    counts = {'search': 0, 'bundles': 0, 'meta': 0, 'other': 0}
     with open(sql_path, 'r', encoding='utf-8') as f:
         for line in f:
             s = line.lstrip()
             if not s or s.startswith('--'):
                 continue
-            if 'INTO graph_nodes' in s or 'FROM graph_nodes' in s:
-                counts['nodes'] += 1
-            elif 'INTO graph_edges' in s or 'FROM graph_edges' in s:
-                counts['edges'] += 1
+            if 'INTO entity_search' in s or 'FROM entity_search' in s or 'INTO graph_nodes' in s or 'FROM graph_nodes' in s:
+                counts['search'] += 1
+            elif 'INTO node_bundles' in s or 'FROM node_bundles' in s or 'INTO graph_edges' in s or 'FROM graph_edges' in s:
+                counts['bundles'] += 1
             elif 'INTO meta_years' in s or 'FROM meta_years' in s:
                 counts['meta'] += 1
             else:
@@ -97,13 +106,13 @@ def count_sql_statements(sql_path: str) -> Dict[str, int]:
 
 def estimate_batch_writes(
     counts: Dict[str, int],
-    mult_nodes: float = 2.0,
-    mult_edges: float = 4.0,
+    mult_search: float = 1.0,
+    mult_bundles: float = 1.0,
 ) -> int:
-    """実測インデックス係数を用いて D1 rows_written 消費見込みを保守的に算出する。"""
+    """Compact D1 (WITHOUT ROWID・副次インデックス 0 本) の rows_written 消費見込みを算出する。"""
     est = (
-        counts.get('nodes', 0) * max(1.0, mult_nodes)
-        + counts.get('edges', 0) * max(1.0, mult_edges)
+        counts.get('search', 0) * max(1.0, mult_search)
+        + counts.get('bundles', 0) * max(1.0, mult_bundles)
         + counts.get('meta', 0) * 1.0
         + counts.get('other', 0) * 10.0
     )
@@ -161,6 +170,74 @@ def run_wrangler_sql(db_name: str, sql_path: str, remote: bool) -> Tuple[bool, i
     return True, rows_written, ''
 
 
+def _find_wrangler_local_sqlite() -> Optional[str]:
+    d1_dir = os.path.join(BASE_DIR, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject')
+    if not os.path.isdir(d1_dir):
+        return None
+    # wrangler.jsonc の database_id に対応する sqlite 優先、無ければ最大ファイル
+    candidates = sorted(glob.glob(os.path.join(d1_dir, '*.sqlite')), key=lambda p: -os.path.getsize(p))
+    for p in candidates:
+        try:
+            conn = sqlite3.connect(f'file:{p}?mode=ro', uri=True)
+            try:
+                has_meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_years'"
+                ).fetchone()
+                if has_meta:
+                    return p
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+    return candidates[0] if candidates else None
+
+
+def _run_fast_local_sqlite(
+    db_name: str,
+    batch_files: List[str],
+    init_sql_path: str,
+    feedback_sql_path: Optional[str],
+    skip_init: bool,
+) -> None:
+    """ローカル Miniflare SQLite へ高速一括投入する（0002_local_feedback.sql は非破壊維持）。"""
+    if not skip_init:
+        ok, _, err_msg = run_wrangler_sql(db_name, init_sql_path, remote=False)
+        if not ok:
+            print(f'[ERROR] {os.path.basename(init_sql_path)} failed:\n{err_msg}', file=sys.stderr)
+            sys.exit(1)
+        if feedback_sql_path and os.path.exists(feedback_sql_path):
+            ok_fb, _, err_fb = run_wrangler_sql(db_name, feedback_sql_path, remote=False)
+            if not ok_fb:
+                print(f'[ERROR] {os.path.basename(feedback_sql_path)} failed:\n{err_fb}', file=sys.stderr)
+                sys.exit(1)
+
+    sqlite_path = _find_wrangler_local_sqlite()
+    if not sqlite_path:
+        print('[ERROR] Local Miniflare D1 SQLite file not found after migration.', file=sys.stderr)
+        sys.exit(1)
+
+    t0 = time.time()
+    conn = sqlite3.connect(sqlite_path, timeout=15)
+    try:
+        conn.execute('PRAGMA synchronous=OFF')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.execute('PRAGMA cache_size=-100000')
+        total = len(batch_files)
+        for idx, bf in enumerate(batch_files, start=1):
+            with open(bf, 'r', encoding='utf-8') as f:
+                sql = f.read()
+            if sql.strip():
+                conn.executescript('BEGIN;\n' + sql + '\nCOMMIT;')
+            if idx % 20 == 0 or idx == total:
+                pct = idx * 100.0 / total
+                print(f'  [LOCAL][FAST] {idx}/{total} ({pct:.1f}%) ({time.time() - t0:.1f}s)')
+        conn.execute('ANALYZE')
+        conn.commit()
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    finally:
+        conn.close()
+
+
 def _compute_manifest_hash(manifest_path: str) -> str:
     with open(manifest_path, 'rb') as f:
         return hashlib.sha256(f.read()).hexdigest()[:16]
@@ -175,8 +252,8 @@ def _default_state(db_name: str, manifest_hash: str, total_batches: int) -> Dict
         'last_completed_index': 0,
         'total_rows_inserted': 0,
         'total_d1_rows_written': 0,
-        'mult_nodes': DEFAULT_MULT_NODES,
-        'mult_edges': 4.0,
+        'mult_search': DEFAULT_MULT_NODES,
+        'mult_bundles': DEFAULT_MULT_NODES,
         'runs': [],
     }
 
@@ -214,8 +291,10 @@ def seed_batches(
     reset: bool = False,
     force_today: bool = False,
     init_sql_path: Optional[str] = None,
+    feedback_sql_path: Optional[str] = None,
     diff_mode: bool = False,
     ledger_path: Optional[str] = None,
+    fast_local: bool = False,
     sql_runner: Optional[Callable[[str, str, bool], Tuple[bool, int, str]]] = None,
     utc_date_provider: Optional[Callable[[], str]] = None,
 ) -> Dict[str, Any]:
@@ -251,6 +330,18 @@ def seed_batches(
             with open(deltas_path, 'r', encoding='utf-8') as f:
                 batch_deltas = json.load(f)
 
+    if fast_local and not remote and not diff_mode and sql_runner is None:
+        eff_init = init_sql_path or os.path.join(BASE_DIR, 'migrations', '0001_init.sql')
+        eff_fb = feedback_sql_path if feedback_sql_path is not None else os.path.join(BASE_DIR, 'migrations', '0002_local_feedback.sql')
+        _run_fast_local_sqlite(db_name, batch_files, eff_init, eff_fb, skip_init)
+        ledger_target_src = os.path.join(batches_dir, 'ledger_target.sqlite')
+        if os.path.exists(ledger_target_src) and eff_ledger_path:
+            d1_ledger.install_ledger_snapshot(ledger_target_src, eff_ledger_path)
+        st = _default_state(db_name, manifest_hash, total)
+        st['init_applied'] = not skip_init
+        st['last_completed_index'] = total
+        return st
+
     eff_state_file = state_file
     if eff_state_file is None and remote:
         eff_state_file = os.path.join(batches_dir, '.remote_seed_state.json')
@@ -260,7 +351,6 @@ def seed_batches(
             state = json.load(f)
         if state.get('manifest_hash') != manifest_hash:
             if diff_mode:
-                # 新しい diff バッチ生成時は状態ファイルを新 manifest で安全にリセット
                 state = _default_state(db_name, manifest_hash, total)
             elif int(state.get('last_completed_index', 0)) > 0:
                 print(
@@ -341,12 +431,20 @@ def seed_batches(
         if not ok:
             print(f'[ERROR] {os.path.basename(eff_init_sql)} failed:\n{err_msg}', file=sys.stderr)
             sys.exit(1)
+        if not remote:
+            eff_fb_sql = feedback_sql_path if feedback_sql_path is not None else os.path.join(BASE_DIR, 'migrations', '0002_local_feedback.sql')
+            if eff_fb_sql and os.path.exists(eff_fb_sql):
+                ok_fb, fb_writes, err_fb = runner(db_name, eff_fb_sql, False)
+                if not ok_fb:
+                    print(f'[ERROR] {os.path.basename(eff_fb_sql)} failed:\n{err_fb}', file=sys.stderr)
+                    sys.exit(1)
+                init_writes += fb_writes
         state['init_applied'] = True
         session_writes += init_writes
         _record_progress(init_writes, 0, None)
 
-    mult_nodes = float(state.get('mult_nodes', DEFAULT_MULT_NODES))
-    mult_edges = float(state.get('mult_edges', 4.0))
+    mult_search = float(state.get('mult_search', DEFAULT_MULT_NODES))
+    mult_bundles = float(state.get('mult_bundles', DEFAULT_MULT_NODES))
 
     print(
         f'[{mode}] Seeding batches #{effective_start}..#{total} from {batches_dir} '
@@ -357,8 +455,8 @@ def seed_batches(
     for idx in range(effective_start, total + 1):
         bf = batch_files[idx - 1]
         counts = count_sql_statements(bf)
-        row_cnt = counts['nodes'] + counts['edges'] + counts['meta']
-        est_writes = estimate_batch_writes(counts, mult_nodes=mult_nodes, mult_edges=mult_edges)
+        row_cnt = counts['search'] + counts['bundles'] + counts['meta']
+        est_writes = estimate_batch_writes(counts, mult_search=mult_search, mult_bundles=mult_bundles)
 
         if eff_max_writes > 0 and (today_prior_writes + session_writes + est_writes) > eff_max_writes:
             can_force_first = (today_prior_writes == 0 and session_batches == 0 and est_writes <= 100_000)
@@ -380,15 +478,14 @@ def seed_batches(
             sys.exit(1)
 
         eff_writes = actual_writes if actual_writes > 0 else est_writes
-        # Update observed per-row D1 index multiplier
         if actual_writes > 0 and row_cnt > 0:
             obs_ratio = max(1.0, actual_writes / float(row_cnt))
-            if counts['edges'] == 0 and counts['nodes'] > 0:
-                mult_nodes = round(max(1.0, obs_ratio), 3)
-                state['mult_nodes'] = mult_nodes
-            elif counts['nodes'] == 0 and counts['edges'] > 0:
-                mult_edges = round(max(1.0, obs_ratio), 3)
-                state['mult_edges'] = mult_edges
+            if counts['bundles'] == 0 and counts['search'] > 0:
+                mult_search = round(max(1.0, obs_ratio), 3)
+                state['mult_search'] = mult_search
+            elif counts['search'] == 0 and counts['bundles'] > 0:
+                mult_bundles = round(max(1.0, obs_ratio), 3)
+                state['mult_bundles'] = mult_bundles
 
         session_batches += 1
         session_rows_inserted += row_cnt
@@ -429,9 +526,10 @@ def seed_batches(
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Seed FundMesh Cloudflare D1 database with daily quota splitting')
+    parser = argparse.ArgumentParser(description='Seed FundMesh Cloudflare D1 database (Compact D1 + Local Feedback)')
     parser.add_argument('--db-name', default='fundmesh-db')
     parser.add_argument('--remote', action='store_true', help='リモート本番D1へ投入する')
+    parser.add_argument('--fast-local', action='store_true', help='ローカル Miniflare SQLite へ高速直接投入する')
     parser.add_argument('--batches-dir', default=None, help='SQLバッチディレクトリ')
     parser.add_argument('--start-index', type=int, default=None, help='再開用バッチ番号 (1始まり)')
     parser.add_argument('--skip-init', action='store_true', help='0001_init.sql をスキップ')
@@ -489,6 +587,7 @@ def main():
         force_today=args.force_today,
         diff_mode=args.diff,
         ledger_path=args.ledger,
+        fast_local=args.fast_local,
     )
 
 
