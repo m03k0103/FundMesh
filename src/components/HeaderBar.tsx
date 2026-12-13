@@ -274,7 +274,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </button>
 
         <a
-          href="https://m03k0103.github.io/Giin/"
+          href="https://giin.sibw.dev/"
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border hover:opacity-80 transition-opacity"
