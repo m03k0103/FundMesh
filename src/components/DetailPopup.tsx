@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check, AlertTriangle, Building2 } from 'lucide-react';
-import type { FeedbackIssueType, GraphEdgeRow, GraphNodeRow, OcrFeedbackItem } from '../types/graph';
+import type { FeedbackIssueType, GraphEdgeRow, GraphNodeRow, OcrFeedbackItem, OrgCategoryBreakdown } from '../types/graph';
 import {
+  aggregateCounterpartyFlows,
   checkOrganizationBalance,
   createOcrFeedback,
   deleteOcrFeedback,
@@ -23,6 +24,7 @@ interface DetailPopupProps {
   neighborEdges: GraphEdgeRow[];
   otherIncomeAmount?: number;
   otherExpenseAmount?: number;
+  breakdown?: OrgCategoryBreakdown | null;
   isLoadingNeighbors: boolean;
   onClose: () => void;
   onFocusNode: (nodeId: string) => void;
@@ -33,8 +35,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   selectedEdge,
   getNodeById,
   neighborEdges,
-  otherIncomeAmount = 0,
-  otherExpenseAmount = 0,
+  breakdown = null,
   isLoadingNeighbors,
   onClose,
   onFocusNode,
@@ -147,12 +148,36 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
 
   if (!selectedNode) return null;
 
-  const { incoming, outgoing, affiliations } = partitionDetailEdges(selectedNode, neighborEdges);
+  const { incoming: rawIncoming, outgoing: rawOutgoing, affiliations } = partitionDetailEdges(selectedNode, neighborEdges);
+  const incoming = aggregateCounterpartyFlows(rawIncoming, 'incoming');
+  const outgoing = aggregateCounterpartyFlows(rawOutgoing, 'outgoing');
+  const isOrgNode = selectedNode.node_type === 'organization';
   const orgBalance =
-    selectedNode.node_type === 'organization' && !isLoadingNeighbors
-      ? checkOrganizationBalance(selectedNode, incoming, outgoing, otherIncomeAmount, otherExpenseAmount)
+    isOrgNode && !isLoadingNeighbors && breakdown
+      ? checkOrganizationBalance(selectedNode, incoming, outgoing, 0, 0, breakdown)
       : null;
   const ntaCorporateUrl = getNtaCorporateUrl(selectedNode.node_id, selectedNode.node_type);
+  const incomeBreakdownRows: Array<{ label: string; amount: number }> = breakdown
+    ? [
+        { label: '党費・会費', amount: Number(breakdown.dues_amount || 0) },
+        { label: '寄附（個人献金）', amount: Number(breakdown.donation_individual || 0) },
+        { label: '寄附（企業・団体献金）', amount: Number(breakdown.donation_corp || 0) },
+        { label: '寄附（政治団体）', amount: Number(breakdown.donation_political_org || 0) },
+        ...(Number(breakdown.donation_anonymous || 0) > 0
+          ? [{ label: '政党匿名寄附', amount: Number(breakdown.donation_anonymous || 0) }]
+          : []),
+        { label: '事業（パーティー等）', amount: Number(breakdown.business_income_total || 0) },
+        { label: '借入金', amount: Number(breakdown.loan_income_total || 0) },
+        { label: '本部・支部からの交付金', amount: Number(breakdown.grant_income_total || 0) },
+        { label: 'その他の収入', amount: Number(breakdown.other_income_total || 0) },
+      ]
+    : [];
+  const expenseBreakdownRows: Array<{ label: string; amount: number }> = breakdown
+    ? [
+        { label: '経常経費', amount: Number(breakdown.ordinary_expense_total || 0) },
+        { label: '政治活動費', amount: Number(breakdown.political_expense_total || 0) },
+      ]
+    : [];
 
   return (
     <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
@@ -246,8 +271,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
         <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
           <div className="text-[11px] flex items-center justify-between gap-1" style={{ color: 'var(--income-color)' }}>
             <span className="flex items-center gap-1">
-              <ArrowDownLeft className="w-3.5 h-3.5" />
-              <span>収入（IN）</span>
+              <ArrowDownLeft className="w-3.5 h-3.5 shrink-0" />
+              <span>本年の収入</span>
             </span>
             {orgBalance && !orgBalance.incomeMatches && (
               <span
@@ -267,8 +292,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
         <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
           <div className="text-[11px] flex items-center justify-between gap-1" style={{ color: 'var(--expense-color)' }}>
             <span className="flex items-center gap-1">
-              <ArrowUpRight className="w-3.5 h-3.5" />
-              <span>支出（OUT）</span>
+              <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+              <span>本年の支出</span>
             </span>
             {orgBalance && !orgBalance.expenseMatches && (
               <span
@@ -299,15 +324,15 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
           <div className="space-y-0.5 min-w-0">
-            <div className="font-semibold">データ調整中（総括表と明細合計が一致していません）</div>
+            <div className="font-semibold">データ調整中（本年の収支とカテゴリ内訳合計が一致していません）</div>
             {!orgBalance.incomeMatches && (
               <div className="opacity-90 font-mono text-[10px] break-all">
-                収入（IN）≠ 主な収入元＋その他の収入（合計 {formatYen(orgBalance.incomeSum)}）
+                本年の収入 ≠ 収入内訳合計（合計 {formatYen(orgBalance.incomeSum)}）
               </div>
             )}
             {!orgBalance.expenseMatches && (
               <div className="opacity-90 font-mono text-[10px] break-all">
-                支出（OUT）≠ 主な支出先＋その他の支出（合計 {formatYen(orgBalance.expenseSum)}）
+                本年の支出 ≠ 支出内訳合計（合計 {formatYen(orgBalance.expenseSum)}）
               </div>
             )}
           </div>
@@ -321,6 +346,22 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
           {isLoadingNeighbors && (
             <div className="text-[11px] opacity-70 text-right">詳細フローを同期中...</div>
           )}
+
+          {/* Income category breakdown (organization only) */}
+          {isOrgNode && breakdown && (
+            <div className="p-2.5 rounded-xl space-y-1" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <div className="font-bold text-[11px] mb-1" style={{ color: 'var(--income-color)' }}>
+                収入内訳
+              </div>
+              {incomeBreakdownRows.map((row) => (
+                <div key={row.label} className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="opacity-85 truncate">{row.label}</span>
+                  <span className="font-mono shrink-0">{formatYen(row.amount)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Incoming list */}
           <div>
             <div className="font-bold text-[11px] mb-1.5 flex items-center justify-between" style={{ color: 'var(--income-color)' }}>
@@ -340,7 +381,12 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
                       className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-blue-500/10 flex items-center justify-between gap-2 cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-subtle)' }}
                     >
-                      <span className="truncate">{peer ? peer.label : e.source_id}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate">{peer ? peer.label : e.source_id}</div>
+                        {e.category && (
+                          <div className="text-[10px] opacity-65 truncate">{e.category}</div>
+                        )}
+                      </div>
                       <span className="font-mono text-[11px] shrink-0">{formatYen(e.amount)}</span>
                     </button>
                   );
@@ -348,6 +394,21 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
               </div>
             )}
           </div>
+
+          {/* Expense category breakdown (organization only) */}
+          {isOrgNode && breakdown && (
+            <div className="p-2.5 rounded-xl space-y-1" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <div className="font-bold text-[11px] mb-1" style={{ color: 'var(--expense-color)' }}>
+                支出内訳
+              </div>
+              {expenseBreakdownRows.map((row) => (
+                <div key={row.label} className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="opacity-85 truncate">{row.label}</span>
+                  <span className="font-mono shrink-0">{formatYen(row.amount)}</span>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Outgoing list */}
           <div>
@@ -381,34 +442,6 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
               </div>
             )}
           </div>
-
-          {(otherIncomeAmount > 0 || otherExpenseAmount > 0) && (
-            <div
-              className="p-2.5 rounded-xl text-xs space-y-1.5"
-              style={{ backgroundColor: 'var(--bg-subtle)' }}
-            >
-              <div className="font-bold text-[11px] opacity-85">その他収支（総括表との差額）</div>
-              {otherIncomeAmount > 0 && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px]" style={{ color: 'var(--income-color)' }}>
-                    その他の収入
-                  </span>
-                  <span className="font-mono text-[11px] font-semibold">{formatYen(otherIncomeAmount)}</span>
-                </div>
-              )}
-              {otherExpenseAmount > 0 && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px]" style={{ color: 'var(--expense-color)' }}>
-                    その他の支出
-                  </span>
-                  <span className="font-mono text-[11px] font-semibold">{formatYen(otherExpenseAmount)}</span>
-                </div>
-              )}
-              <div className="text-[10px] opacity-65 leading-snug">
-                ※ 5万円以下の少額寄附・会費・明細記載基準未満の支出など、個別明細と総括表の差額
-              </div>
-            </div>
-          )}
 
           {affiliations.length > 0 && (
             <div>

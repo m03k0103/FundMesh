@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import sys
 import time
+import unicodedata
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -31,11 +32,8 @@ import d1_ledger
 BASE_DIR = os.path.dirname(_SCRIPT_DIR)
 DEFAULT_OUT_DIR = os.path.join(BASE_DIR, 'migrations', 'seed_batches')
 
-# 4-band layout X ranges (left bands + center + unified right band ordered by income & edge count)
-BAND_LEFT_SINGLE = (-11880.0, -7392.0)
-BAND_LEFT_MULTI = (-7128.0, -5544.0)
-BAND_CENTER = (-5280.0, 5280.0)
-BAND_RIGHT = (5544.0, 21120.0)
+# Radial party-centered layout spacing parameters (no hard vertical X-band walls)
+CENTER_CONTOUR_BIN_H = 80.0
 
 
 def resolve_giin_dir(giin_dir: Optional[str] = None) -> str:
@@ -145,10 +143,78 @@ PARTY_FORMAL_NAMES: Dict[str, str] = {
     '中道': '中道改革連合',
     '民主改革の会': '民主改革の会',
     '沖縄': '沖縄の風',
-    '無所属': '無所属',
 }
 
+NON_PARTY_NAMES = frozenset({'', '無所属', 'その他'})
+
+
+def _is_real_party(party_name: Optional[str]) -> bool:
+    """無所属・その他・空文字を除外し、実在政党かどうかを判定する。"""
+    return str(party_name or '').strip() not in NON_PARTY_NAMES
+
 SPLIT_PDF_RE = re.compile(r'(?:[（(]\s*[0-9０-９]+\s*[／/]\s*[0-9０-９]+\s*[）)]|〔[^〕]*〕)')
+
+BREAKDOWN_COLS: Tuple[str, ...] = (
+    'dues_amount',
+    'donation_individual',
+    'donation_corp',
+    'donation_political_org',
+    'donation_anonymous',
+    'business_income_total',
+    'loan_income_total',
+    'grant_income_total',
+    'other_income_total',
+    'ordinary_expense_total',
+    'political_expense_total',
+)
+
+_NOISE_PURPOSE_EXACT = frozenset({'', '!!', '〃', '〃〃', '同上', '―', '-', 'ー', '・', '不明', 'その他', 'なし', '無', 'null', 'none'})
+_NOISE_PURPOSE_RE = re.compile(r'^[\s\W\d_]+$', re.UNICODE)
+_NON_PERSON_NAME_PREFIXES = frozenset({'税理士', '弁護士', '司法書士', '行政書士', '公認会計士', '社会保険労務士', '医師', '株式会社', '有限会社'})
+
+
+def _clean_expense_purpose(
+    raw_purpose: str,
+    *,
+    payee_names: Sequence[str] = (),
+    anonymize_person: bool = False,
+) -> str:
+    """支出の目的を正規化し、ノイズ記号や（公開版個人宛て時の）個人名を除去する。"""
+    s = unicodedata.normalize('NFKC', str(raw_purpose or ''))
+    s = re.sub(r'\s+', ' ', s).strip()
+    if not s or s.lower() in _NOISE_PURPOSE_EXACT:
+        return ''
+    if _NOISE_PURPOSE_RE.match(s) or len(s) <= 1:
+        return ''
+
+    if anonymize_person and payee_names:
+        tokens: List[str] = []
+        seen_tok: set[str] = set()
+        for nm in payee_names:
+            norm_nm = re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', str(nm or ''))).strip()
+            if not norm_nm:
+                continue
+            compact_nm = re.sub(r'\s+', '', norm_nm)
+            cands = [norm_nm, compact_nm] + [
+                p for p in norm_nm.split(' ') if len(p) >= 2 and p not in _NON_PERSON_NAME_PREFIXES
+            ]
+            for c in cands:
+                if len(c) >= 2 and c not in seen_tok:
+                    seen_tok.add(c)
+                    tokens.append(c)
+        tokens.sort(key=len, reverse=True)
+        for tok in tokens:
+            esc = re.escape(tok)
+            s = re.sub(rf'[(（][^)）]*{esc}[^)）]*[)）]', ' ', s)
+            s = re.sub(rf'{esc}(?:\s*(?:様|氏|殿|先生|さん|へ))?', ' ', s)
+        s = re.sub(r'[(（]\s*[)）]', ' ', s)
+        s = re.sub(r'\s+', ' ', s).strip(' 　・/,-‐―')
+        if not s or s.lower() in _NOISE_PURPOSE_EXACT or _NOISE_PURPOSE_RE.match(s) or len(s) <= 1:
+            return ''
+
+    if len(s) > 60:
+        s = s[:59].rstrip() + '…'
+    return s
 
 
 def normalize_org_name(name: str) -> str:
@@ -249,6 +315,32 @@ def _resolve_eid(raw_eid: Optional[str], alias_map: Dict[str, str]) -> str:
     return cur
 
 
+_COUNTERPARTY_PARTY_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r'自由民主|自民党|自臼民主'), '自民'),
+    (re.compile(r'立憲民主'), '立憲'),
+    (re.compile(r'公明党|公明覚'), '公明'),
+    (re.compile(r'日本維新の会|維新の会'), '維新'),
+    (re.compile(r'国民民主'), '国民'),
+    (re.compile(r'日本共産党|共産党'), '共産'),
+    (re.compile(r'れいわ新選組|いのちの党'), 'いのち'),
+    (re.compile(r'社会民主|社民党'), '社民'),
+    (re.compile(r'参政党'), '参政'),
+    (re.compile(r'日本保守党'), '保守'),
+    (re.compile(r'チームみらい'), 'みらい'),
+)
+
+
+def infer_party_from_org_label(label: Optional[str]) -> str:
+    """Infer short party name from a political organization's display label."""
+    s = str(label or '').strip()
+    if not s:
+        return ''
+    for pat, short in _COUNTERPARTY_PARTY_RULES:
+        if pat.search(s):
+            return short
+    return ''
+
+
 def _classify_counterparty(
     kind_hint: str,
     eid: str,
@@ -263,21 +355,22 @@ def _classify_counterparty(
     return 'corp'
 
 
-def apply_five_band_layout(
+def apply_radial_layout(
     nodes: Dict[str, Dict[str, Any]],
     edges: Dict[str, Dict[str, Any]],
     org_pol_map: Dict[str, List[Dict[str, Any]]],
     party_uid_by_name: Dict[str, str],
 ) -> None:
-    """5層X帯域・政党縦レーン配置と空間ハッシュ螺旋パッキングでノード座標とサイズを確定する。"""
+    """各政党（本部）ノードを中心に放射状・ボイドレスに配置し、法人・個人は収支大小で左右へ配置する。"""
     PARTY_LANE_ORDER = ['自民', '維新', '国民', '立憲', '公明', '参政', '共産', 'いのち', '保守', '社民', 'みらい']
+    golden = 2.399963229728653
     party_nodes = [n for n in nodes.values() if n['node_type'] == 'party']
 
     def _party_sort_key(n: Dict[str, Any]) -> Tuple[int, int, int]:
-        pname = n['party_name'] or '無所属'
+        pname = n['party_name'] or ''
         if pname in PARTY_LANE_ORDER:
             return (0, PARTY_LANE_ORDER.index(pname), -n['total_volume'])
-        if pname in ('無所属', 'その他', ''):
+        if not _is_real_party(pname):
             return (2, 0, -n['total_volume'])
         return (1, 0, -n['total_volume'])
 
@@ -286,69 +379,119 @@ def apply_five_band_layout(
     pols_by_party: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for n in nodes.values():
         if n['node_type'] == 'politician':
-            pols_by_party[n['party_name'] or '無所属'].append(n)
+            pkey = n['party_name'] if _is_real_party(n.get('party_name')) else ''
+            pols_by_party[pkey].append(n)
 
     org_nodes = [n for n in nodes.values() if n['node_type'] == 'organization']
+    ext_party_polorgs = [
+        n for n in nodes.values()
+        if n['node_type'] not in ('party', 'politician', 'organization')
+        and (n.get('org_category') or '') == '政治団体'
+        and _is_real_party(n.get('party_name'))
+    ]
     orgs_by_party_count: Dict[str, int] = defaultdict(int)
     for on in org_nodes:
-        orgs_by_party_count[on['party_name'] or '無所属'] += 1
+        okey = on['party_name'] if _is_real_party(on.get('party_name')) else ''
+        if int(on.get('lod_tier') or 3) in (1, 2):
+            orgs_by_party_count[okey] += 1
+    for en in ext_party_polorgs:
+        if int(en.get('lod_tier') or 3) in (1, 2):
+            orgs_by_party_count[en['party_name']] += 1
+    if not orgs_by_party_count:
+        for on in org_nodes:
+            okey = on['party_name'] if _is_real_party(on.get('party_name')) else ''
+            orgs_by_party_count[okey] += 1
+        for en in ext_party_polorgs:
+            orgs_by_party_count[en['party_name']] += 1
 
-    lane_gap = 90.0
-    lane_heights: List[float] = []
-    for pn in party_nodes:
-        pname = pn['party_name'] or '無所属'
+    # Party hubs + fallback unaffiliated group ('') stacked vertically along X = 0
+    hub_specs: List[Tuple[str, Optional[Dict[str, Any]]]] = [
+        (pn['party_name'] or '', pn) for pn in party_nodes
+    ]
+    if pols_by_party.get('') or any((on['party_name'] if _is_real_party(on.get('party_name')) else '') == '' for on in org_nodes):
+        hub_specs.append(('', None))
+
+    disc_radii: List[float] = []
+    for pname, _pn in hub_specs:
         cnt = len(pols_by_party.get(pname, [])) + orgs_by_party_count.get(pname, 0)
-        lane_heights.append(max(180.0, math.sqrt(cnt + 1) * 92.0))
+        disc_radii.append(max(140.0, 34.0 * math.sqrt(cnt + 1)))
 
-    total_h = sum(lane_heights) + lane_gap * max(0, len(party_nodes) - 1)
+    party_gap = 48.0
+    total_h = sum(2.0 * r for r in disc_radii) + party_gap * max(0, len(hub_specs) - 1)
     cur_top = total_h / 2.0
-    party_lanes: Dict[str, Tuple[float, float, float]] = {}  # party_name -> (center_y, y_min, y_max)
-    for pn, lh in zip(party_nodes, lane_heights):
-        y_max = cur_top
-        y_min = cur_top - lh
-        cy = (y_max + y_min) / 2.0
-        cur_top = y_min - lane_gap
-        pn['x'] = 0.0
-        pn['y'] = round(cy, 2)
-        pn['size'] = _log_size(pn['total_volume'], 30.8, 57.2, 3e9)
-        party_lanes[pn['party_name'] or '無所属'] = (cy, y_min, y_max)
+    party_hubs: Dict[str, Tuple[float, float]] = {}  # party_name -> (hub_y, disc_r)
+    for (pname, pn), dr in zip(hub_specs, disc_radii):
+        cy = cur_top - dr
+        cur_top -= 2.0 * dr + party_gap
+        if pn is not None:
+            pn['x'] = 0.0
+            pn['y'] = round(cy, 2)
+            pn['size'] = _log_size(pn['total_volume'], 30.8, 57.2, 3e9)
+        party_hubs[pname] = (cy, dr)
 
-    # Place politicians within their party's vertical lane (Center column)
+    # 1. Place politicians radially around their party headquarters node (X=0, Y=cy)
+    party_pol_inner_r: Dict[str, float] = {}
     for pname, plist in pols_by_party.items():
         plist.sort(key=lambda n: -n['total_volume'])
-        cy, y_min, y_max = party_lanes.get(pname, (0.0, -90.0, 90.0))
-        half_h = max(40.0, (y_max - y_min) * 0.44)
+        cy, _dr = party_hubs.get(pname, (0.0, 160.0))
+        party_r = float(nodes[party_uid_by_name[pname]]['size']) if pname in party_uid_by_name and party_uid_by_name[pname] in nodes else 32.0
+        max_r = party_r + 30.0
         for idx, pn in enumerate(plist):
-            ang = idx * 2.399963229728653  # golden angle
-            frac = math.sqrt((idx + 1) / max(1, len(plist)))
-            pn['x'] = round(max(-3168.0, min(3168.0, math.cos(ang) * 2970.0 * frac)), 2)
-            pn['y'] = round(max(y_min + 12.0, min(y_max - 12.0, cy + math.sin(ang) * half_h * frac)), 2)
+            ang = idx * golden
+            r_pol = party_r + 30.0 + 20.0 * math.sqrt(idx + 1)
+            max_r = max(max_r, r_pol)
+            pn['x'] = round(math.cos(ang) * r_pol, 2)
+            pn['y'] = round(cy + math.sin(ang) * r_pol, 2)
             pn['size'] = _log_size(pn['total_volume'], 14.3, 29.7, 5e8)
+        party_pol_inner_r[pname] = max_r
 
-    # Place organizations within their linked politician/party lane (Center column)
+    # 2. Place political organizations radially around linked same-party politician or party headquarters
     orgs_by_anchor: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for on in org_nodes:
+        org_pname = on['party_name'] if _is_real_party(on.get('party_name')) else ''
         pols = org_pol_map.get(on['node_id'], [])
+        pol_anchor = ''
         if pols:
-            anchor_id = str(pols[0]['unique_entity_id'])
+            cand_uid = str(pols[0]['unique_entity_id'])
+            cand_node = nodes.get(cand_uid)
+            cand_pname = (cand_node.get('party_name') if cand_node and _is_real_party(cand_node.get('party_name')) else '')
+            if (not org_pname) or (cand_pname == org_pname):
+                pol_anchor = cand_uid
+        if pol_anchor:
+            anchor_id = pol_anchor
         else:
-            pname = on['party_name'] or '無所属'
-            anchor_id = party_uid_by_name.get(pname) or party_uid_by_name.get('無所属', '')
+            anchor_id = (party_uid_by_name.get(org_pname) or f'__hub__:{org_pname}') if org_pname else '__hub__:'
         orgs_by_anchor[anchor_id].append(on)
+
     for anchor_id, olist in orgs_by_anchor.items():
-        ax = nodes[anchor_id]['x'] if anchor_id in nodes else 0.0
-        ay = nodes[anchor_id]['y'] if anchor_id in nodes else 0.0
+        is_pol_anchor = False
+        hub_pname = ''
+        if anchor_id in nodes:
+            ax = float(nodes[anchor_id]['x'])
+            ay = float(nodes[anchor_id]['y'])
+            if nodes[anchor_id]['node_type'] == 'politician':
+                is_pol_anchor = True
+            else:
+                hub_pname = nodes[anchor_id].get('party_name') or ''
+        elif anchor_id.startswith('__hub__:'):
+            hub_pname = anchor_id[len('__hub__:'):]
+            ax = 0.0
+            ay = party_hubs.get(hub_pname, (0.0, 160.0))[0]
+        else:
+            ax = 0.0
+            ay = 0.0
+
         olist.sort(key=lambda n: -n['total_volume'])
+        base_r = 24.0 if is_pol_anchor else party_pol_inner_r.get(hub_pname, 56.0)
+        step_r = 16.0 if is_pol_anchor else 30.0
         for idx, on in enumerate(olist):
-            pname = on['party_name'] or '無所属'
-            _, y_min, y_max = party_lanes.get(pname, (ay, ay - 90.0, ay + 90.0))
-            r = 42.0 + 24.0 * math.sqrt(idx + 1)
-            ang = _stable_angle(on['node_id']) + idx * 2.399963229728653
-            on['x'] = round(max(-4488.0, min(4488.0, ax + math.cos(ang) * r * 6.6)), 2)
-            on['y'] = round(max(y_min + 10.0, min(y_max - 10.0, ay + math.sin(ang) * min(r, (y_max - y_min) * 0.46))), 2)
+            r = base_r + step_r * math.sqrt(idx + 1)
+            ang = _stable_angle(on['node_id']) + idx * golden
+            on['x'] = round(ax + math.cos(ang) * r, 2)
+            on['y'] = round(ay + math.sin(ang) * r, 2)
             on['size'] = _log_size(on['total_volume'], 11.0, 35.2, 5e8)
 
-    # Place donors (Left), dual-role (Center), and recipients (Right) at amount-weighted centroid Y
+    # 3. Collect neighbor organization coordinates & edge counts for external nodes
     neighbor_orgs: Dict[str, List[Tuple[float, float, int]]] = defaultdict(list)
     income_edge_count: Dict[str, int] = defaultdict(int)
     expense_edge_count: Dict[str, int] = defaultdict(int)
@@ -357,101 +500,96 @@ def apply_five_band_layout(
             income_edge_count[e['source_id']] += 1
             tgt = nodes.get(e['target_id'])
             if tgt is not None and tgt['node_type'] == 'organization':
-                neighbor_orgs[e['source_id']].append((tgt['x'], tgt['y'], e['amount']))
+                neighbor_orgs[e['source_id']].append((float(tgt['x']), float(tgt['y']), int(e['amount'])))
         elif e['edge_type'] == 'expense':
             expense_edge_count[e['target_id']] += 1
             src = nodes.get(e['source_id'])
             if src is not None and src['node_type'] == 'organization':
-                neighbor_orgs[e['target_id']].append((src['x'], src['y'], e['amount']))
+                neighbor_orgs[e['target_id']].append((float(src['x']), float(src['y']), int(e['amount'])))
 
-    left_single_nodes: List[Dict[str, Any]] = []
-    left_multi_nodes: List[Dict[str, Any]] = []
+    # 4. Partition nodes strictly into Center (political parties/politicians/orgs), Left, and Right
     center_nodes: List[Dict[str, Any]] = [
         n for n in nodes.values() if n['node_type'] in ('party', 'politician', 'organization')
     ]
+    left_nodes: List[Dict[str, Any]] = []
     right_nodes: List[Dict[str, Any]] = []
+    deferred_external_lr: List[Tuple[str, Dict[str, Any], float, float]] = []
 
+    fallback_center_y = party_hubs.get('', (0.0, 160.0))[0]
+    ext_party_polorgs_by_party: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for nid, n in nodes.items():
         if n['node_type'] in ('party', 'politician', 'organization'):
             continue
         anchors = neighbor_orgs.get(nid, [])
         if anchors:
             w_tot = sum(max(1, a[2]) for a in anchors)
-            cy = sum(a[1] * max(1, a[2]) for a in anchors) / w_tot
+            cx_a = sum(a[0] * max(1, a[2]) for a in anchors) / w_tot
+            cy_a = sum(a[1] * max(1, a[2]) for a in anchors) / w_tot
         else:
-            cy = 0.0
+            cx_a = 0.0
+            cy_a = fallback_center_y
 
         ang = _stable_angle(nid)
-        jitter_x = math.cos(ang) * 495.0
-        jitter_y = math.sin(ang) * 45.0
-        vol_ratio = min(1.0, math.log10(max(10_000, n['total_volume'])) / 9.0)  # 0..1
+        is_political_org = (n.get('org_category') or '') == '政治団体'
 
         if n['node_type'] == 'other_income':
             n['size'] = _log_size(n['total_volume'], 6.2, 15.4, 3e8)
-            n['x'] = round(-6072.0 + math.cos(ang) * 198.0, 2)
-            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            left_multi_nodes.append(n)
+            deferred_external_lr.append(('left', n, cy_a + math.sin(ang) * 18.0, ang))
         elif n['node_type'] == 'other_expense':
             n['size'] = _log_size(n['total_volume'], 6.2, 15.4, 3e8)
-            n['x'] = round(6072.0 + math.cos(ang) * 198.0, 2)
-            n['y'] = round(cy + math.sin(ang) * 18.0, 2)
-            right_nodes.append(n)
+            deferred_external_lr.append(('right', n, cy_a + math.sin(ang) * 18.0, ang))
+        elif is_political_org:
+            # External political organizations stay in Center; real-party orgs belong in their party's disc
+            n['size'] = _log_size(n['total_volume'], 7.0, 20.9, 2e8)
+            ext_pname = n['party_name'] if _is_real_party(n.get('party_name')) else ''
+            if ext_pname and ext_pname in party_hubs:
+                ext_party_polorgs_by_party[ext_pname].append(n)
+            else:
+                bias_x = -24.0 if int(n.get('total_out') or 0) >= int(n.get('total_in') or 0) else 24.0
+                n['x'] = round(cx_a + bias_x + math.cos(ang) * 42.0, 2)
+                n['y'] = round(cy_a + math.sin(ang) * 42.0, 2)
+                center_nodes.append(n)
         else:
+            # Corporations & individuals strictly belong to Left (out >= in) or Right (in > out)
             if n['node_type'] == 'corp':
                 n['size'] = _log_size(n['total_volume'], 7.0, 20.9, 2e8)
             else:
                 n['size'] = _log_size(n['total_volume'], 4.4, 12.1, 1e7)
 
-            is_political_org = (n.get('org_category') or '') == '政治団体'
-            is_pure_funder = (not is_political_org) and n['total_out'] > 0 and n['total_in'] == 0
-            is_pure_recipient = (not is_political_org) and n['total_in'] > 0 and n['total_out'] == 0
-            if is_pure_funder:
-                if income_edge_count.get(nid, 0) == 1:
-                    base_x = -11352.0 + vol_ratio * 3432.0
-                    n['x'] = round(max(-11616.0, min(-7656.0, base_x + jitter_x)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    left_single_nodes.append(n)
-                else:
-                    base_x = -6864.0 + vol_ratio * 1056.0
-                    n['x'] = round(max(-6996.0, min(-5676.0, base_x + jitter_x * 0.45)), 2)
-                    n['y'] = round(cy + jitter_y, 2)
-                    left_multi_nodes.append(n)
-            elif is_pure_recipient:
-                # New Layer 4 (BAND_RIGHT): higher income further left; ties broken by higher edge count further left
-                inc_log = math.log10(max(1_000, int(n['total_in'])))
-                inc_ratio = (min(9.0, max(3.0, inc_log)) - 3.0) / 6.0
-                deg = max(1, expense_edge_count.get(nid, 1))
-                deg_ratio = min(1.0, math.log10(deg) / 2.0)
-                base_x = 20724.0 - inc_ratio * 13640.0 - deg_ratio * 1364.0
-                n['x'] = round(max(5676.0, min(20944.0, base_x + math.cos(ang) * 20.0)), 2)
-                n['y'] = round(cy + jitter_y, 2)
-                right_nodes.append(n)
-            else:
-                # Political orgs (even single-sided) and dual-role nodes stay in Center column
-                side = -1.0 if n['total_out'] >= n['total_in'] else 1.0
-                base_cx = 3894.0 if is_political_org else 4488.0
-                n['x'] = round(side * (base_cx + abs(math.cos(ang)) * 561.0), 2)
-                n['y'] = round(cy + jitter_y * 0.6, 2)
-                center_nodes.append(n)
+            tot_out = int(n.get('total_out') or 0)
+            tot_in = int(n.get('total_in') or 0)
+            side = 'left' if tot_out >= tot_in else 'right'
+            deferred_external_lr.append((side, n, cy_a + math.sin(ang) * 45.0, ang))
 
-    def _pack_non_overlapping(
+    for ext_pname, elist in ext_party_polorgs_by_party.items():
+        hub_y, disc_r = party_hubs[ext_pname]
+        base_r = max(party_pol_inner_r.get(ext_pname, 56.0), disc_r * 0.35)
+        max_ext_r = max(base_r + 32.0, disc_r * 0.9)
+        elist.sort(key=lambda nd: (-int(nd.get('total_volume') or 0), str(nd['node_id'])))
+        for idx, en in enumerate(elist):
+            r = min(max_ext_r, base_r + 26.0 * math.sqrt(idx + 1))
+            e_ang = _stable_angle(en['node_id']) + idx * golden
+            en['x'] = round(math.cos(e_ang) * r, 2)
+            en['y'] = round(hub_y + math.sin(e_ang) * r, 2)
+            center_nodes.append(en)
+
+    # Shared spatial-hash packing state across Center, Left, and Right so no region ever overlaps
+    cell_size = 76.0  # >= max non-party min_d (36 + 36 + 3.5 = 75.5)
+    pad = 3.5
+    t3_cell = 36.0
+    floor = math.floor
+    cos = math.cos
+    sin = math.sin
+    sqrt = math.sqrt
+
+    grid: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = defaultdict(list)
+    large_nodes: List[Tuple[float, float, float]] = []  # r > 36 (party hubs)
+    t3_cell_count: Dict[Tuple[int, int], int] = defaultdict(int)
+
+    def _pack_tier12_and_collect_t3(
         col_nodes: List[Dict[str, Any]],
-        min_x: float,
-        max_x: float,
-        y_bounds_fn: Optional[Callable[[Dict[str, Any]], Optional[Tuple[float, float]]]] = None,
-    ) -> None:
-        """Tier1-2は空間ハッシュ非重なり配置(76x76セル・O(1))、Tier3は軽量セル密度分散(16回探索・O(1))で高速配置する。"""
-        if not col_nodes:
-            return
-        cell_size = 76.0  # >= max non-party min_d (36 + 36 + 3.5 = 75.5) so 3x3 check is exact
-        pad = 3.5
-        t3_cell = 36.0
-        floor = math.floor
-        cos = math.cos
-        sin = math.sin
-        sqrt = math.sqrt
-        golden = 2.399963229728653
-
+        x_constraint_fn: Optional[Callable[[float, float, float], float]] = None,
+    ) -> List[Dict[str, Any]]:
         t12_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) in (1, 2)]
         t3_nodes = [nd for nd in col_nodes if int(nd.get('lod_tier') or 3) not in (1, 2)]
         t12_nodes.sort(
@@ -470,15 +608,10 @@ def apply_five_band_layout(
             )
         )
 
-        grid: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = defaultdict(list)
-        large_nodes: List[Tuple[float, float, float]] = []  # r > 16 (party hubs only)
-        t3_cell_count: Dict[Tuple[int, int], int] = defaultdict(int)
-
-        # Pass 1: Strict non-overlapping packing for Tier 1-2 nodes
         for nd in t12_nodes:
             r = max(2.0, float(nd['size']))
             if nd['node_type'] == 'party':
-                cx = max(min_x + r, min(max_x - r, float(nd['x'])))
+                cx = float(nd['x'])
                 cy = float(nd['y'])
                 large_nodes.append((cx, cy, r))
                 t3_cell_count[(int(floor(cx / t3_cell)), int(floor(cy / t3_cell)))] += 2
@@ -486,27 +619,13 @@ def apply_five_band_layout(
                 nd['y'] = round(cy, 2)
                 continue
 
-            x_lo = min_x + r
-            x_hi = max_x - r
-            if x_lo > x_hi:
-                x_lo = x_hi = 0.5 * (min_x + max_x)
-
-            yb = y_bounds_fn(nd) if y_bounds_fn else None
-            y_lo = yb[0] + r if yb else None
-            y_hi = yb[1] - r if yb else None
-            if y_lo is not None and y_hi is not None and y_lo > y_hi:
-                mid_y = 0.5 * (yb[0] + yb[1])
-                y_lo = y_hi = mid_y
-
-            x0 = max(x_lo, min(x_hi, float(nd['x'])))
+            x0 = float(nd['x'])
             y0 = float(nd['y'])
-            if y_lo is not None and y_hi is not None:
-                y0 = max(y_lo, min(y_hi, y0))
+            if x_constraint_fn is not None:
+                x0 = x_constraint_fn(x0, y0, r)
 
-            step = max(r * 1.8, 26.0)
-            max_probes = 1400
-            strict_y_limit = 350
-
+            step = max(r * 1.4, 22.0)
+            max_probes = 1600
             best_x, best_y = x0, y0
             best_ov = 10 ** 9
             base_ang = _stable_angle(nd['node_id'])
@@ -517,14 +636,10 @@ def apply_five_band_layout(
                 else:
                     rad = step * sqrt(k) if k <= 500 else step * sqrt(500) + (k - 500) * 4.0
                     ang = base_ang + k * golden
-                    cx = max(x_lo, min(x_hi, x0 + cos(ang) * rad))
+                    cx = x0 + cos(ang) * rad
                     cy = y0 + sin(ang) * rad
-                    if y_lo is not None and y_hi is not None:
-                        if k <= strict_y_limit:
-                            cy = max(y_lo, min(y_hi, cy))
-                        else:
-                            slack = min(80.0, (k - strict_y_limit) * 0.15)
-                            cy = max(y_lo - slack, min(y_hi + slack, cy))
+                    if x_constraint_fn is not None:
+                        cx = x_constraint_fn(cx, cy, r)
 
                 ov = 0
                 for px, py, pr in large_nodes:
@@ -571,25 +686,18 @@ def apply_five_band_layout(
             nd['x'] = round(best_x, 2)
             nd['y'] = round(best_y, 2)
 
-        # Pass 2: Fast O(1) cell-density spreading for Tier 3 nodes (does not displace Tier 1-2)
+        return t3_nodes
+
+    def _pack_tier3(
+        t3_nodes: List[Dict[str, Any]],
+        x_constraint_fn: Optional[Callable[[float, float, float], float]] = None,
+    ) -> None:
         for nd in t3_nodes:
             r = max(2.0, float(nd['size']))
-            x_lo = min_x + r
-            x_hi = max_x - r
-            if x_lo > x_hi:
-                x_lo = x_hi = 0.5 * (min_x + max_x)
-
-            yb = y_bounds_fn(nd) if y_bounds_fn else None
-            y_lo = yb[0] + r if yb else None
-            y_hi = yb[1] - r if yb else None
-            if y_lo is not None and y_hi is not None and y_lo > y_hi:
-                mid_y = 0.5 * (yb[0] + yb[1])
-                y_lo = y_hi = mid_y
-
-            x0 = max(x_lo, min(x_hi, float(nd['x'])))
+            x0 = float(nd['x'])
             y0 = float(nd['y'])
-            if y_lo is not None and y_hi is not None:
-                y0 = max(y_lo, min(y_hi, y0))
+            if x_constraint_fn is not None:
+                x0 = x_constraint_fn(x0, y0, r)
 
             best_x, best_y = x0, y0
             best_cnt = 10 ** 9
@@ -601,10 +709,10 @@ def apply_five_band_layout(
                 else:
                     rad = 40.0 * sqrt(k)
                     ang = base_ang + k * golden
-                    cx = max(x_lo, min(x_hi, x0 + cos(ang) * rad))
+                    cx = x0 + cos(ang) * rad
                     cy = y0 + sin(ang) * rad
-                    if y_lo is not None and y_hi is not None:
-                        cy = max(y_lo, min(y_hi, cy))
+                    if x_constraint_fn is not None:
+                        cx = x_constraint_fn(cx, cy, r)
                 cnt = t3_cell_count.get((int(floor(cx / t3_cell)), int(floor(cy / t3_cell))), 0)
                 if cnt < best_cnt:
                     best_cnt = cnt
@@ -616,18 +724,101 @@ def apply_five_band_layout(
             nd['x'] = round(best_x, 2)
             nd['y'] = round(best_y, 2)
 
-    def _center_y_bounds(nd: Dict[str, Any]) -> Optional[Tuple[float, float]]:
-        if nd['node_type'] in ('party', 'politician', 'organization'):
-            pname = nd['party_name'] or '無所属'
-            lane = party_lanes.get(pname)
-            if lane:
-                return (lane[1] + 6.0, lane[2] - 6.0)
-        return None
+    # Pass 1: Pack Center Tier 1-2 first to establish the organic contour of each party disc
+    center_t3 = _pack_tier12_and_collect_t3(center_nodes)
 
-    _pack_non_overlapping(left_single_nodes, BAND_LEFT_SINGLE[0], BAND_LEFT_SINGLE[1])
-    _pack_non_overlapping(left_multi_nodes, BAND_LEFT_MULTI[0], BAND_LEFT_MULTI[1])
-    _pack_non_overlapping(center_nodes, BAND_CENTER[0], BAND_CENTER[1], y_bounds_fn=_center_y_bounds)
-    _pack_non_overlapping(right_nodes, BAND_RIGHT[0], BAND_RIGHT[1])
+    bin_min_x: Dict[int, float] = {}
+    bin_max_x: Dict[int, float] = {}
+    for nd in center_nodes:
+        if int(nd.get('lod_tier') or 3) not in (1, 2):
+            continue
+        nx = float(nd['x'])
+        ny = float(nd['y'])
+        nr = max(2.0, float(nd['size']))
+        b_lo = int(floor((ny - nr) / CENTER_CONTOUR_BIN_H))
+        b_hi = int(floor((ny + nr) / CENTER_CONTOUR_BIN_H))
+        for b in range(b_lo, b_hi + 1):
+            prev_min = bin_min_x.get(b)
+            bin_min_x[b] = (nx - nr) if prev_min is None else min(prev_min, nx - nr)
+            prev_max = bin_max_x.get(b)
+            bin_max_x[b] = (nx + nr) if prev_max is None else max(prev_max, nx + nr)
+
+    def _center_contour_bounds(y: float) -> Tuple[float, float]:
+        b0 = int(floor(y / CENTER_CONTOUR_BIN_H))
+        mins: List[float] = []
+        maxs: List[float] = []
+        for b in (b0 - 1, b0, b0 + 1):
+            if b in bin_min_x:
+                mins.append(bin_min_x[b])
+            if b in bin_max_x:
+                maxs.append(bin_max_x[b])
+        c_min = min(mins) if mins else 0.0
+        c_max = max(maxs) if maxs else 0.0
+        return (min(0.0, c_min), max(0.0, c_max))
+
+    def _left_bound(cx: float, cy: float, r: float) -> float:
+        limit = _center_contour_bounds(cy)[0] - r - pad - 6.0
+        if cx > limit:
+            # Smoothly push/reflect outward to the left so nodes never pile onto a vertical seam
+            return limit - (cx - limit) * 0.5
+        return cx
+
+    def _right_bound(cx: float, cy: float, r: float) -> float:
+        limit = _center_contour_bounds(cy)[1] + r + pad + 6.0
+        if cx < limit:
+            # Smoothly push/reflect outward to the right so nodes never pile onto a vertical seam
+            return limit + (limit - cx) * 0.5
+        return cx
+
+    # Seed Left and Right initial coordinates right outside the curved Center contour (void-free, no outer walls)
+    for side, n, cy, ang in deferred_external_lr:
+        r = max(2.0, float(n['size']))
+        c_min_x, c_max_x = _center_contour_bounds(cy)
+        vol_ratio = min(1.0, math.log10(max(10_000, int(n['total_volume']))) / 9.0)
+        nid = n['node_id']
+
+        if side == 'left':
+            if n['node_type'] == 'other_income':
+                x0 = c_min_x - r - 14.0 - abs(cos(ang)) * 40.0
+            elif income_edge_count.get(nid, 0) == 1:
+                x0 = c_min_x - r - 160.0 - (1.0 - vol_ratio) * 260.0 - abs(cos(ang)) * 90.0
+            else:
+                x0 = c_min_x - r - 16.0 - (1.0 - vol_ratio) * 140.0 - abs(cos(ang)) * 50.0
+            n['x'] = round(x0, 2)
+            n['y'] = round(cy, 2)
+            left_nodes.append(n)
+        else:
+            if n['node_type'] == 'other_expense':
+                x0 = c_max_x + r + 14.0 + abs(cos(ang)) * 40.0
+            else:
+                # Higher income further left (closer to Center); ties broken by higher expense edge count
+                inc_log = math.log10(max(1_000, int(n['total_in'])))
+                inc_ratio = (min(9.0, max(3.0, inc_log)) - 3.0) / 6.0
+                deg = max(1, expense_edge_count.get(nid, 1))
+                deg_ratio = min(1.0, math.log10(deg) / 2.0)
+                x0 = (
+                    c_max_x
+                    + r
+                    + 16.0
+                    + (1.0 - inc_ratio) * 520.0
+                    + (1.0 - deg_ratio) * 140.0
+                    + abs(cos(ang)) * 60.0
+                )
+            n['x'] = round(x0, 2)
+            n['y'] = round(cy, 2)
+            right_nodes.append(n)
+
+    # Pass 2: Pack Left & Right Tier 1-2 nodes hugging Center contour with NO outer X walls
+    left_t3 = _pack_tier12_and_collect_t3(left_nodes, x_constraint_fn=_left_bound)
+    right_t3 = _pack_tier12_and_collect_t3(right_nodes, x_constraint_fn=_right_bound)
+
+    # Pass 3: Pack Tier 3 nodes (fast cell-density dispersion) without outer X walls
+    _pack_tier3(center_t3)
+    _pack_tier3(left_t3, x_constraint_fn=_left_bound)
+    _pack_tier3(right_t3, x_constraint_fn=_right_bound)
+
+
+apply_five_band_layout = apply_radial_layout
 
 
 def build_graph_for_year(
@@ -688,14 +879,17 @@ def build_graph_for_year(
         return uid
 
     # 1. Reports & orgs for this fiscal year (keyed by org unique_entity_id)
+    rep_cols = _table_columns(conn, 'reports')
+    avail_bd_cols = [c for c in BREAKDOWN_COLS if c in rep_cols]
+    bd_select_sql = (', ' + ', '.join(f'r.{c}' for c in avail_bd_cols)) if avail_bd_cols else ''
     reports = conn.execute(
-        '''SELECT r.report_uid, r.org_unique_entity_id, r.fiscal_year,
+        f'''SELECT r.report_uid, r.org_unique_entity_id, r.fiscal_year,
                   COALESCE(r.income_current_year, 0) AS inc_curr,
                   COALESCE(r.total_expense, 0) AS exp_tot,
                   COALESCE(NULLIF(r.org_source_pdf_name, ''), NULLIF(o.org_source_pdf_name, ''), r.source_pdf_name, o.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
                   o.org_name, COALESCE(o.org_category, '') AS org_category,
-                  COALESCE(pf.pref_name, '') AS pref_name
+                  COALESCE(pf.pref_name, '') AS pref_name{bd_select_sql}
            FROM reports r
            JOIN organizations o ON o.unique_entity_id = r.org_unique_entity_id
            LEFT JOIN prefectures pf ON pf.pref_code = o.pref_code
@@ -704,19 +898,22 @@ def build_graph_for_year(
     ).fetchall()
 
     # Sum itemized income & expense per org unique_entity_id
+    inc_cols = _table_columns(conn, 'income_lines')
+    inc_cat_expr = "COALESCE(NULLIF(i.category, ''), i.donor_type)" if 'category' in inc_cols else 'i.donor_type'
     inc_rows = conn.execute(
-        '''SELECT r.org_unique_entity_id, i.donor_unique_entity_id, i.donor_type, i.payer_name,
-                  i.is_other_aggregate,
-                  COALESCE(NULLIF(i.payer_prefecture, ''), '不明') AS pref,
-                  COALESCE(NULLIF(i.occupation_category, ''), 'その他・不明') AS occ,
-                  COALESCE(NULLIF(i.payer_occupation, ''), NULLIF(i.occupation_category, ''), '職業未記載') AS occ_raw,
-                  COALESCE(NULLIF(i.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), i.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
-                  COALESCE(r.pdf_url, '') AS src_pdf_url,
-                  SUM(i.amount) AS amt, COUNT(*) AS cnt, MAX(r.report_uid) AS report_uid
-           FROM income_lines i
-           JOIN reports r ON r.report_uid = i.report_uid
-           WHERE r.fiscal_year = ? AND i.amount > 0
-           GROUP BY r.org_unique_entity_id, i.donor_unique_entity_id, i.donor_type, i.is_other_aggregate''',
+        f'''SELECT r.org_unique_entity_id, i.donor_unique_entity_id, i.donor_type,
+                   {inc_cat_expr} AS inc_cat, i.payer_name,
+                   i.is_other_aggregate,
+                   COALESCE(NULLIF(i.payer_prefecture, ''), '不明') AS pref,
+                   COALESCE(NULLIF(i.occupation_category, ''), 'その他・不明') AS occ,
+                   COALESCE(NULLIF(i.payer_occupation, ''), NULLIF(i.occupation_category, ''), '職業未記載') AS occ_raw,
+                   COALESCE(NULLIF(i.org_source_pdf_name, ''), NULLIF(r.org_source_pdf_name, ''), i.source_pdf_name, r.source_pdf_name, '') AS src_pdf,
+                   COALESCE(r.pdf_url, '') AS src_pdf_url,
+                   SUM(i.amount) AS amt, COUNT(*) AS cnt, MAX(r.report_uid) AS report_uid
+            FROM income_lines i
+            JOIN reports r ON r.report_uid = i.report_uid
+            WHERE r.fiscal_year = ? AND i.amount > 0
+            GROUP BY r.org_unique_entity_id, i.donor_unique_entity_id, i.donor_type, inc_cat, i.is_other_aggregate''',
         (fy,),
     ).fetchall()
 
@@ -737,6 +934,35 @@ def build_graph_for_year(
                     COALESCE(NULLIF(e.expense_group, ''), ''), COALESCE(NULLIF(e.category, ''), '')''',
         (fy,),
     ).fetchall()
+
+    exp_cols = _table_columns(conn, 'expense_lines')
+    has_exp_purpose = 'purpose' in exp_cols
+    exp_purposes_by_key: Dict[Tuple[str, str, str, str, str, str], List[Tuple[str, str]]] = defaultdict(list)
+    if has_exp_purpose:
+        for pr in conn.execute(
+            '''SELECT r.org_unique_entity_id, e.recipient_type, e.recipient_org_unique_entity_id,
+                      e.payee_unique_entity_id, COALESCE(e.payee_name, '') AS payee_name,
+                      COALESCE(NULLIF(e.expense_group, ''), '') AS exp_group,
+                      COALESCE(NULLIF(e.category, ''), '') AS cat,
+                      COALESCE(e.purpose, '') AS purpose
+               FROM expense_lines e
+               JOIN reports r ON r.report_uid = e.report_uid
+               WHERE r.fiscal_year = ? AND e.amount > 0 AND e.is_other_aggregate = 0
+                 AND COALESCE(e.purpose, '') != ''
+               ORDER BY e.amount DESC, e.rowid ASC''',
+            (fy,),
+        ).fetchall():
+            pkey = (
+                _resolve_eid(pr['org_unique_entity_id'], redirect_map),
+                str(pr['recipient_type'] or ''),
+                _resolve_eid(pr['recipient_org_unique_entity_id'], redirect_map),
+                _resolve_eid(pr['payee_unique_entity_id'], redirect_map),
+                str(pr['exp_group'] or ''),
+                str(pr['cat'] or ''),
+            )
+            plist = exp_purposes_by_key[pkey]
+            if len(plist) < 8:
+                plist.append((str(pr['purpose'] or ''), str(pr['payee_name'] or '')))
 
     inc_by_org: Dict[str, List[sqlite3.Row]] = defaultdict(list)
     inc_sum_by_org: Dict[str, int] = defaultdict(int)
@@ -776,6 +1002,8 @@ def build_graph_for_year(
                 'exp_tot': 0,
                 'src_pdf': r['src_pdf'],
                 'src_pdf_url': r['src_pdf_url'],
+                'breakdown_sums': [0] * len(BREAKDOWN_COLS),
+                'has_breakdown': False,
             }
         else:
             if rep_vol > org_meta[org_uid]['best_rep_vol']:
@@ -785,6 +1013,12 @@ def build_graph_for_year(
                 org_meta[org_uid]['org_category'] = cat
         org_meta[org_uid]['inc_curr'] += int(r['inc_curr'])
         org_meta[org_uid]['exp_tot'] += int(r['exp_tot'])
+        for idx_bd, col_bd in enumerate(BREAKDOWN_COLS):
+            if col_bd in avail_bd_cols:
+                val_bd = r[col_bd]
+                if val_bd is not None:
+                    org_meta[org_uid]['breakdown_sums'][idx_bd] += int(val_bd)
+                    org_meta[org_uid]['has_breakdown'] = True
         if not org_meta[org_uid]['src_pdf'] and r['src_pdf']:
             org_meta[org_uid]['src_pdf'] = r['src_pdf']
         if not org_meta[org_uid]['src_pdf_url'] and r['src_pdf_url']:
@@ -952,16 +1186,19 @@ def build_graph_for_year(
 
     # 2. Add party, politician, and organization nodes + affiliation edges
     for org_uid, om in active_orgs.items():
-        parties = org_party_map.get(org_uid, [])
-        primary_party = parties[0] if parties else '無所属'
+        parties = [p for p in org_party_map.get(org_uid, []) if _is_real_party(p)]
+        primary_party = parties[0] if parties else ''
         org_nid = fm_keys.make_node_id(org_uid)
         org_lod = 1 if (org_uid in top_tier1_orgs or om['volume'] >= 5_000_000 or org_uid in exp_by_org) else 2
+        pols = org_pol_map.get(org_uid, [])
+        pol_names = list(dict.fromkeys(str(p.get('name') or '').strip() for p in pols if str(p.get('name') or '').strip()))
+        org_label = f"{om['org_name']}（{'・'.join(pol_names)}）" if (pol_names and om['org_category'] != '政党') else om['org_name']
         ensure_node(
             org_nid,
             node_type='organization',
-            label=om['org_name'],
+            label=org_label,
             party_name=primary_party,
-            color=get_party_color(primary_party),
+            color=get_party_color(primary_party or '無所属'),
             lod_tier=org_lod,
             org_category=om['org_category'],
             prefecture=om['pref_name'],
@@ -972,30 +1209,34 @@ def build_graph_for_year(
         nodes[org_nid]['total_in'] = om['inc_curr']
         nodes[org_nid]['total_out'] = om['exp_tot']
         nodes[org_nid]['total_volume'] = om['volume']
+        if om['has_breakdown']:
+            nodes[org_nid]['_breakdown'] = list(om['breakdown_sums'])
 
-        party_vol[primary_party] += om['volume']
-        p_nid = fm_keys.make_node_id(get_party_uid(primary_party))
-        ensure_node(
-            p_nid,
-            node_type='party',
-            label=get_party_formal(primary_party),
-            party_name=primary_party,
-            color=get_party_color(primary_party),
-            lod_tier=1,
-        )
+        p_nid = ''
+        if _is_real_party(primary_party):
+            party_vol[primary_party] += om['volume']
+            p_nid = fm_keys.make_node_id(get_party_uid(primary_party))
+            ensure_node(
+                p_nid,
+                node_type='party',
+                label=get_party_formal(primary_party),
+                party_name=primary_party,
+                color=get_party_color(primary_party),
+                lod_tier=1,
+            )
 
-        pols = org_pol_map.get(org_uid, [])
         if pols:
             for pol in pols:
                 pol_uid = pol['unique_entity_id']
                 pol_nid = fm_keys.make_node_id(pol_uid)
-                pol_party = pol['party'] or primary_party
+                raw_pol_party = str(pol['party'] or '').strip()
+                pol_party = (raw_pol_party if _is_real_party(raw_pol_party) else '') or primary_party
                 ensure_node(
                     pol_nid,
                     node_type='politician',
                     label=pol['name'],
                     party_name=pol_party,
-                    color=get_party_color(pol_party),
+                    color=get_party_color(pol_party or '無所属'),
                     lod_tier=1 if org_lod == 1 else 2,
                     prefecture=pol['pref_name'],
                     diet_member_id=pol['diet_member_id'],
@@ -1003,19 +1244,20 @@ def build_graph_for_year(
                 )
                 prev_in, prev_out = pol_vol[pol_uid]
                 pol_vol[pol_uid] = (prev_in + om['eff_inc'], prev_out + om['eff_exp'])
-                # Party -> Politician affiliation
-                pol_p_nid = fm_keys.make_node_id(get_party_uid(pol_party))
-                ensure_node(
-                    pol_p_nid,
-                    node_type='party',
-                    label=get_party_formal(pol_party),
-                    party_name=pol_party,
-                    color=get_party_color(pol_party),
-                    lod_tier=1,
-                )
-                add_edge(pol_p_nid, pol_nid, 'affiliation', 0, 1, 1 if org_lod == 1 else 2, '所属政党')
+                # Party -> Politician affiliation (実在政党のみ。無所属は政党ノード/所属線を作らない)
+                if _is_real_party(pol_party):
+                    pol_p_nid = fm_keys.make_node_id(get_party_uid(pol_party))
+                    ensure_node(
+                        pol_p_nid,
+                        node_type='party',
+                        label=get_party_formal(pol_party),
+                        party_name=pol_party,
+                        color=get_party_color(pol_party),
+                        lod_tier=1,
+                    )
+                    add_edge(pol_p_nid, pol_nid, 'affiliation', 0, 1, 1 if org_lod == 1 else 2, '所属政党')
                 add_edge(pol_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '関係政治団体', om['src_pdf'], '', om['report_uid'])
-        else:
+        elif _is_real_party(primary_party) and p_nid:
             add_edge(p_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '政党紐づけ', om['src_pdf'], '', om['report_uid'])
 
     # Update party & politician aggregated volumes
@@ -1043,6 +1285,7 @@ def build_graph_for_year(
             rep_uid = int(ir['report_uid'] or om['report_uid'])
             itemized_inc += amt
             dtype = ir['donor_type'] or '個人'
+            edge_cat = (ir['inc_cat'] or dtype).strip()
             dname = (ir['payer_name'] or '不明').strip()
             pref = (ir['pref'] or '不明').strip() or '不明'
             occ_raw = (ir['occ_raw'] or '職業未記載').strip() or '職業未記載'
@@ -1051,7 +1294,7 @@ def build_graph_for_year(
 
             if donor_uid in active_orgs:
                 elod = 1 if amt >= 1_000_000 else 2
-                add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
+                add_edge(dnid, org_nid, 'income', amt, cnt, elod, edge_cat, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
                 continue
 
             emeta = entity_meta.get(donor_uid, {})
@@ -1067,9 +1310,10 @@ def build_graph_for_year(
                 node_occ = eff_occ
             elif bucket == 'political_org':
                 ntype = 'corp'
-                dcolor = '#8B5CF6'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                 display_label = emeta.get('canonical_name') or dname
+                inferred_party = infer_party_from_org_label(display_label)
+                dcolor = party_color_map.get(inferred_party, '#8B5CF6') if inferred_party else '#8B5CF6'
                 node_cat = '政治団体'
                 node_occ = ir['occ']
             else:
@@ -1077,6 +1321,7 @@ def build_graph_for_year(
                 dcolor = '#F59E0B'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                 display_label = emeta.get('canonical_name') or dname
+                inferred_party = ''
                 node_cat = dtype
                 node_occ = ir['occ']
 
@@ -1084,7 +1329,7 @@ def build_graph_for_year(
                 dnid,
                 node_type=ntype,
                 label=display_label,
-                party_name='',
+                party_name=inferred_party if bucket == 'political_org' else '',
                 color=dcolor,
                 lod_tier=elod,
                 org_category=node_cat,
@@ -1095,7 +1340,7 @@ def build_graph_for_year(
             )
             nodes[dnid]['total_out'] += amt
             nodes[dnid]['total_volume'] += amt
-            add_edge(dnid, org_nid, 'income', amt, cnt, elod, dtype, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
+            add_edge(dnid, org_nid, 'income', amt, cnt, elod, edge_cat, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
 
         rem_inc = max(0, om['inc_curr'] - itemized_inc)
         if rem_inc > 0:
@@ -1128,11 +1373,14 @@ def build_graph_for_year(
             itemized_exp += amt
             rtype = er['recipient_type'] or '不明'
             rname = (er['payee_name'] or '不明').strip()
-            rec_org_uid = _resolve_eid(er['recipient_org_unique_entity_id'], redirect_map)
+            rec_org_raw_resolved = _resolve_eid(er['recipient_org_unique_entity_id'], redirect_map)
             payee_uid = _resolve_eid(er['payee_unique_entity_id'], redirect_map)
+            rec_org_uid = rec_org_raw_resolved
             if (not rec_org_uid or rec_org_uid not in active_orgs) and payee_uid and payee_uid in active_orgs:
                 rec_org_uid = payee_uid
 
+            is_indiv_anon = False
+            cand_payee_names: List[str] = [rname]
             if rec_org_uid and rec_org_uid in active_orgs:
                 rnid = fm_keys.make_node_id(rec_org_uid)
                 elod = 1 if amt >= 1_000_000 else 2
@@ -1144,6 +1392,7 @@ def build_graph_for_year(
                 rpref_raw = (er['pref'] or '不明').strip() or '不明'
                 rpref = rpref_raw if rpref_raw != '不明' else (emeta.get('prefecture') or '不明')
                 if bucket == 'individual':
+                    is_indiv_anon = bool(anonymize_individuals)
                     ntype = 'individual'
                     rcolor = '#94A3B8'
                     elod = 2 if amt >= 500_000 else 3
@@ -1152,13 +1401,17 @@ def build_graph_for_year(
                         exp_label = f'個人（{rpref}・{ent_occ}）' if ent_occ else f'個人（{rpref}）'
                     else:
                         exp_label = emeta.get('canonical_name') or rname
+                    if emeta.get('canonical_name'):
+                        cand_payee_names.append(emeta['canonical_name'])
+                    exp_party = ''
                     node_cat = '個人'
                     node_occ = ent_occ
                 elif bucket == 'political_org':
                     ntype = 'corp'
-                    rcolor = '#8B5CF6'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                     exp_label = emeta.get('canonical_name') or rname
+                    exp_party = infer_party_from_org_label(exp_label)
+                    rcolor = party_color_map.get(exp_party, '#8B5CF6') if exp_party else '#8B5CF6'
                     node_cat = '政治団体'
                     node_occ = ''
                 else:
@@ -1166,13 +1419,14 @@ def build_graph_for_year(
                     rcolor = '#F59E0B'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                     exp_label = emeta.get('canonical_name') or rname
+                    exp_party = ''
                     node_cat = rtype
                     node_occ = ''
                 ensure_node(
                     rnid,
                     node_type=ntype,
                     label=exp_label,
-                    party_name='',
+                    party_name=exp_party,
                     color=rcolor,
                     lod_tier=elod,
                     org_category=node_cat,
@@ -1187,9 +1441,31 @@ def build_graph_for_year(
             exp_group = (er['exp_group'] or '').strip()
             exp_cat = (er['cat'] or '').strip()
             if exp_group and exp_cat and exp_group not in exp_cat:
-                edge_cat = f'{exp_group}/{exp_cat}'
+                base_cat = f'{exp_group}/{exp_cat}'
             else:
-                edge_cat = exp_cat or exp_group or '支出'
+                base_cat = exp_cat or exp_group or '支出'
+            cleaned_purp = ''
+            if has_exp_purpose:
+                pkey = (
+                    org_uid,
+                    str(er['recipient_type'] or ''),
+                    rec_org_raw_resolved,
+                    payee_uid,
+                    exp_group,
+                    exp_cat,
+                )
+                for raw_purp, row_payee in exp_purposes_by_key.get(pkey, ()):
+                    cleaned_purp = _clean_expense_purpose(
+                        raw_purp,
+                        payee_names=[*cand_payee_names, row_payee],
+                        anonymize_person=is_indiv_anon,
+                    )
+                    if cleaned_purp:
+                        break
+            if cleaned_purp:
+                edge_cat = f'{base_cat}（{cleaned_purp} ほか{cnt - 1}件）' if cnt > 1 else f'{base_cat}（{cleaned_purp}）'
+            else:
+                edge_cat = base_cat
             add_edge(org_nid, rnid, 'expense', amt, cnt, elod, edge_cat, er['src_pdf'], er['src_pdf_url'], rep_uid)
 
         rem_exp = max(0, om['exp_tot'] - itemized_exp)
@@ -1331,7 +1607,10 @@ def build_compact_d1_records(
                         seen_peers.add(peer_id)
                         peer_ids.append(peer_id)
             peer_tuples = [[vis_node_map[(fy, pid)][c] for c in STATIC_NODE_COLS] for pid in peer_ids]
-            return json.dumps([node_tuple, peer_tuples, edge_tuples, o_in, o_out], ensure_ascii=False, separators=(',', ':'))
+            payload: List[Any] = [node_tuple, peer_tuples, edge_tuples, o_in, o_out]
+            if n.get('node_type') == 'organization' and n.get('_breakdown') is not None:
+                payload.append(n['_breakdown'])
+            return json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
 
         packed = _serialize(top_edges)
         while len(packed.encode('utf-8')) > MAX_BUNDLE_BYTES and len(top_edges) > 10:
@@ -1641,8 +1920,11 @@ STATIC_SEARCH_COLS = [
     'x',
     'y',
     'size',
+    'total_in',
+    'total_out',
     'total_volume',
     'lod_tier',
+    'org_category',
     'prefecture',
 ]
 
@@ -1709,6 +1991,7 @@ def write_static_snapshots(
     target: str,
     anonymize_individuals: bool,
     max_chunk_bytes: int = DEFAULT_MAX_STATIC_CHUNK_BYTES,
+    search_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> List[str]:
     """Workers Static Assets 配信用の overview + 空間タイル JSON 群を出力する。"""
     os.makedirs(static_dir, exist_ok=True)
@@ -1788,7 +2071,7 @@ def write_static_snapshots(
     years_sorted = sorted(metas, key=lambda m: str(m['fiscal_year']), reverse=True)
     party_agg: Dict[Tuple[str, str], List[int]] = {}
     for n in all_nodes:
-        if n.get('node_type') == 'organization' and n.get('party_name'):
+        if n.get('node_type') == 'organization' and _is_real_party(n.get('party_name')):
             key = (str(n['party_name']), str(n.get('color', '#64748B')))
             bucket = party_agg.get(key)
             vol = int(n.get('total_volume') or 0)
@@ -1967,7 +2250,84 @@ def write_static_snapshots(
             },
         )
 
-    # 3. manifest.json
+    search_rows_by_fy: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    if search_rows is not None:
+        for sr in search_rows:
+            search_rows_by_fy[str(sr['fiscal_year'])].append(sr)
+
+    def _emit_compact_search_asset(fy: str, s_rows: Sequence[Dict[str, Any]]) -> None:
+        """search_index_{fy}.json（20 MiB 超過時は _p1.. に自動分割）を書き出す。"""
+        tuples = [[r.get(c) for c in STATIC_SEARCH_COLS] for r in s_rows]
+        full_payload = {
+            'fiscal_year': fy,
+            'node_cols': STATIC_SEARCH_COLS,
+            'nodes': tuples,
+        }
+        if _json_utf8_bytes(full_payload) <= max_chunk_bytes:
+            emit_json(f'search_index_{fy}.json', full_payload)
+            return
+
+        overhead = _json_utf8_bytes({
+            'fiscal_year': fy,
+            'node_cols': STATIC_SEARCH_COLS,
+            'nodes': [],
+        })
+        row_budget = max(1, max_chunk_bytes - overhead)
+        chunks = _split_rows_by_utf8_budget(tuples, row_budget)
+        part_filenames: List[str] = []
+        for idx, chunk_rows in enumerate(chunks, start=1):
+            p_name = f'search_index_{fy}_p{idx}.json'
+            emit_json(
+                p_name,
+                {
+                    'fiscal_year': fy,
+                    'node_cols': STATIC_SEARCH_COLS,
+                    'nodes': chunk_rows,
+                },
+            )
+            part_filenames.append(p_name)
+        emit_json(f'search_index_{fy}.json', {'fiscal_year': fy, 'chunks': part_filenames})
+
+    # 3. search_index_{fy}.json (クライアント内即時検索インデックス)
+    for m in years_sorted:
+        fy = str(m['fiscal_year'])
+        if search_rows is not None:
+            fy_search_rows = sorted(
+                search_rows_by_fy.get(fy, []),
+                key=lambda r: (int(r.get('neg_volume') or 0), str(r['node_id'])),
+            )
+        else:
+            fy_nodes = nodes_by_fy.get(fy, [])
+            fy_edges = edges_by_fy.get(fy, [])
+            deg_map: Dict[str, int] = defaultdict(int)
+            if target == 'public':
+                for e in fy_edges:
+                    s = str(e.get('source_id') or '')
+                    t = str(e.get('target_id') or '')
+                    if s.endswith('#other_in') or t.endswith('#other_out'):
+                        continue
+                    deg_map[s] += 1
+                    if t != s:
+                        deg_map[t] += 1
+            fy_search_rows = []
+            for n in sorted(
+                fy_nodes,
+                key=lambda item: (-int(item.get('total_volume') or 0), str(item['node_id'])),
+            ):
+                ntype = str(n.get('node_type') or '')
+                if ntype in ('other_income', 'other_expense'):
+                    continue
+                nid = str(n['node_id'])
+                vol = int(n.get('total_volume') or 0)
+                if target == 'public':
+                    if ntype == 'individual':
+                        continue
+                    if ntype == 'corp' and deg_map.get(nid, 0) < 2 and vol < PUBLIC_CORP_SEARCH_MIN_VOLUME:
+                        continue
+                fy_search_rows.append(n)
+        _emit_compact_search_asset(fy, fy_search_rows)
+
+    # 4. manifest.json
     emit_json(
         'manifest.json',
         {
@@ -2036,6 +2396,7 @@ def main():
         conn.close()
 
     sql_count = 0
+    search_rows: Optional[List[Dict[str, Any]]] = None
     if not args.static_only:
         search_rows, bundle_rows = build_compact_d1_records(
             all_nodes,
@@ -2111,6 +2472,7 @@ def main():
         static_dir=static_dir,
         target=args.target,
         anonymize_individuals=anonymize_individuals,
+        search_rows=search_rows,
     )
     total_static_bytes = sum(os.path.getsize(p) for p in static_files)
 

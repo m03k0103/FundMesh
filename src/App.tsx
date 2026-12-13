@@ -5,6 +5,7 @@ import type {
   GraphEdgeRow,
   GraphNodeRow,
   MetaYear,
+  OrgCategoryBreakdown,
   ThemeMode,
   TileIndexManifest,
   ViewportState,
@@ -72,6 +73,7 @@ export const App: React.FC = () => {
     income: 0,
     expense: 0,
   });
+  const [neighborBreakdown, setNeighborBreakdown] = useState<OrgCategoryBreakdown | null>(null);
   const [isLoadingNeighbors, setIsLoadingNeighbors] = useState(false);
 
   const syncStats = useCallback((stageOverride?: string, isLoadingFlag?: boolean) => {
@@ -247,6 +249,7 @@ export const App: React.FC = () => {
       }
       setNeighborEdges([]);
       setNeighborOtherAmounts({ income: 0, expense: 0 });
+      setNeighborBreakdown(null);
       return;
     }
 
@@ -271,6 +274,7 @@ export const App: React.FC = () => {
         income: cached.other_income_amount ?? 0,
         expense: cached.other_expense_amount ?? 0,
       });
+      setNeighborBreakdown(cached.breakdown ?? null);
       setIsLoadingNeighbors(false);
       syncStats();
       return;
@@ -279,6 +283,7 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     setIsLoadingNeighbors(true);
     setNeighborOtherAmounts({ income: 0, expense: 0 });
+    setNeighborBreakdown(null);
     setNeighborEdges(loadedIncident.length > 0 ? mergeNeighborEdges([], loadedIncident) : []);
 
     fetchNodeNeighbors(filters.fiscalYear, selectedNodeId, existingRaw?.total_volume, controller.signal)
@@ -292,6 +297,7 @@ export const App: React.FC = () => {
           income: res.other_income_amount ?? 0,
           expense: res.other_expense_amount ?? 0,
         });
+        setNeighborBreakdown(res.breakdown ?? null);
         syncStats();
       })
       .catch(() => {
@@ -391,6 +397,7 @@ export const App: React.FC = () => {
         neighborEdges={neighborEdges}
         otherIncomeAmount={neighborOtherAmounts.income}
         otherExpenseAmount={neighborOtherAmounts.expense}
+        breakdown={neighborBreakdown}
         isLoadingNeighbors={isLoadingNeighbors}
         onClose={() => {
           setSelectedNodeId(null);
@@ -418,7 +425,7 @@ export const App: React.FC = () => {
             <span className="w-2.5 h-2.5 rounded-full inline-block bg-slate-400" />
             <span>個人</span>
           </span>
-          <span className="opacity-70">※ 左列:資金提供 / 中央:政党・議員・政治団体 / 右列:支出先</span>
+          <span className="opacity-70">※ 左側:資金提供 / 中央:政党・議員・政治団体 / 右側:支出先</span>
         </div>
         <div className="text-[10px] opacity-75 leading-relaxed border-t pt-1" style={{ borderColor: 'var(--border-color)' }}>
           ※ 現在データ調整中のため表示内容は正確ではありません ｜ 出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 公開版では個人は「個人（都道府県・職業）」等として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください

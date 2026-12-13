@@ -1,7 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle, Loader2 } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
-import { searchNodes } from '../lib/api';
+import { isSearchIndexReady, preloadSearchIndex, searchNodes } from '../lib/api';
 import { formatPrefectureDisplay, formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
 
 interface HeaderBarProps {
@@ -30,32 +30,89 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const [query, setQuery] = useState('');
   const [isComposing, setIsComposing] = useState(false);
   const [results, setResults] = useState<GraphNodeRow[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    if (isComposing) return;
-    if (!query.trim()) {
-      setResults([]);
-      return;
-    }
-    const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
+  const runSearchNow = useCallback(
+    async (rawQuery: string) => {
+      const trimmed = rawQuery.trim();
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (searchAbortRef.current) {
+        searchAbortRef.current.abort();
+      }
+      if (!trimmed) {
+        setIsSearching(false);
+        setHasSearched(false);
+        setResults([]);
+        setOpen(false);
+        return;
+      }
+
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      setIsSearching(true);
+      setOpen(true);
+
       try {
-        const hits = await searchNodes(filters.fiscalYear, query, 15, controller.signal);
+        const hits = await searchNodes(filters.fiscalYear, trimmed, 15, controller.signal);
         if (controller.signal.aborted) return;
         setResults(hits);
+        setHasSearched(true);
+        setIsSearching(false);
         setOpen(true);
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) return;
         setResults([]);
+        setHasSearched(true);
+        setIsSearching(false);
       }
-    }, 300);
+    },
+    [filters.fiscalYear]
+  );
+
+  useEffect(() => {
+    if (isComposing) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (searchAbortRef.current) {
+        searchAbortRef.current.abort();
+        searchAbortRef.current = null;
+      }
+      setIsSearching(false);
+      setHasSearched(false);
+      setResults([]);
+      setOpen(false);
+      return;
+    }
+
+    const delayMs = isSearchIndexReady(filters.fiscalYear) ? 120 : 400;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void runSearchNow(query);
+    }, delayMs);
+
     return () => {
-      window.clearTimeout(timer);
-      controller.abort();
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (searchAbortRef.current) {
+        searchAbortRef.current.abort();
+        searchAbortRef.current = null;
+      }
     };
-  }, [query, isComposing, filters.fiscalYear]);
+  }, [query, isComposing, filters.fiscalYear, runSearchNow]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -114,7 +171,16 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               setQuery(e.currentTarget.value);
             }}
             onFocus={() => {
-              if (results.length > 0) setOpen(true);
+              void preloadSearchIndex(filters.fiscalYear);
+              if (results.length > 0 || isSearching || (hasSearched && query.trim())) {
+                setOpen(true);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !isComposing && query.trim()) {
+                e.preventDefault();
+                void runSearchNow(query);
+              }
             }}
             placeholder="政党・議員・政治団体・法人を検索..."
             className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border outline-none focus:ring-2 focus:ring-blue-500/40"
@@ -130,6 +196,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               onClick={() => {
                 setQuery('');
                 setResults([]);
+                setIsSearching(false);
+                setHasSearched(false);
                 setOpen(false);
               }}
               className="absolute right-2 opacity-60 hover:opacity-100 cursor-pointer"
@@ -140,11 +208,20 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           )}
         </div>
 
-        {open && results.length > 0 && (
+        {open && (isSearching || results.length > 0 || (hasSearched && query.trim())) && (
           <div
             className="absolute left-0 right-0 mt-1.5 rounded-xl border shadow-2xl max-h-72 overflow-y-auto z-50"
             style={{ backgroundColor: 'var(--bg-card)', borderColor: 'var(--border-color)' }}
           >
+            {isSearching && (
+              <div className="px-3 py-2.5 text-xs flex items-center gap-2 opacity-80">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>検索中...</span>
+              </div>
+            )}
+            {!isSearching && results.length === 0 && hasSearched && query.trim() && (
+              <div className="px-3 py-2.5 text-xs opacity-70">一致する結果がありません</div>
+            )}
             {results.map((node) => (
               <button
                 key={node.node_id}

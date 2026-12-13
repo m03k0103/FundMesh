@@ -6,6 +6,7 @@ import type {
   MetaYear,
   NodeNeighborsResponse,
   OcrFeedbackItem,
+  OrgCategoryBreakdown,
   SpatialTileSpec,
   TileIndexManifest,
 } from '../types/graph';
@@ -186,18 +187,298 @@ export function clearNeighborCache(): void {
   neighborMemoryCache.clear();
 }
 
+export interface SearchIndexPayload {
+  fiscal_year: string;
+  node_cols: string[];
+  nodes: unknown[][];
+}
+
+export interface ChunkedSearchManifest {
+  fiscal_year: string;
+  chunks: string[];
+}
+
+interface IndexedSearchEntry {
+  row: GraphNodeRow;
+  labelLower: string;
+  partyLower: string;
+  prefLower: string;
+  prefecture: string;
+}
+
+const MAX_SEARCH_RESULT_CACHE = 200;
+const searchIndexCache = new Map<string, IndexedSearchEntry[]>();
+const searchIndexPromises = new Map<string, Promise<boolean>>();
+const searchIndexUnavailable = new Set<string>();
+const searchResultCache = new Map<string, GraphNodeRow[]>();
+
+const SEARCH_NODE_DEFAULTS: Partial<GraphNodeRow> = {
+  occupation: '',
+  diet_member_id: '',
+  house: '',
+  source_pdf_name: '',
+  source_pdf_url: '',
+  report_uid: 0,
+};
+
+function createAbortError(): Error {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function setSearchResultCache(key: string, rows: GraphNodeRow[]): void {
+  if (searchResultCache.has(key)) {
+    searchResultCache.delete(key);
+  }
+  searchResultCache.set(key, rows);
+  if (searchResultCache.size > MAX_SEARCH_RESULT_CACHE) {
+    const oldest = searchResultCache.keys().next().value;
+    if (oldest) searchResultCache.delete(oldest);
+  }
+}
+
+export function isSearchIndexReady(year: string): boolean {
+  return searchIndexCache.has(year);
+}
+
+export async function preloadSearchIndex(year: string): Promise<boolean> {
+  if (!year) return false;
+  if (searchIndexCache.has(year)) return true;
+  if (searchIndexUnavailable.has(year)) return false;
+
+  const existing = searchIndexPromises.get(year);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const url = `/data/search_index_${encodeURIComponent(year)}.json`;
+      const payload = await fetchStaticJson<SearchIndexPayload | ChunkedSearchManifest>(url);
+      if (!payload) {
+        searchIndexUnavailable.add(year);
+        return false;
+      }
+
+      const rawRows: GraphNodeRow[] = [];
+      if ('chunks' in payload && Array.isArray(payload.chunks)) {
+        const chunkPayloads = await Promise.all(
+          payload.chunks.map((fn) => fetchStaticJson<SearchIndexPayload>(`/data/${fn}`))
+        );
+        for (const chunk of chunkPayloads) {
+          if (!chunk || !Array.isArray(chunk.node_cols) || !Array.isArray(chunk.nodes)) {
+            searchIndexUnavailable.add(year);
+            return false;
+          }
+          appendAll(
+            rawRows,
+            mapCompactRows<GraphNodeRow>(chunk.node_cols, chunk.nodes, {
+              ...SEARCH_NODE_DEFAULTS,
+              fiscal_year: chunk.fiscal_year || year,
+            })
+          );
+        }
+      } else if ('node_cols' in payload && Array.isArray(payload.node_cols) && Array.isArray(payload.nodes)) {
+        appendAll(
+          rawRows,
+          mapCompactRows<GraphNodeRow>(payload.node_cols, payload.nodes, {
+            ...SEARCH_NODE_DEFAULTS,
+            fiscal_year: payload.fiscal_year || year,
+          })
+        );
+      } else {
+        searchIndexUnavailable.add(year);
+        return false;
+      }
+
+      const entries: IndexedSearchEntry[] = new Array(rawRows.length);
+      for (let i = 0; i < rawRows.length; i++) {
+        const r = rawRows[i];
+        const pref = String(r.prefecture || '');
+        entries[i] = {
+          row: r,
+          labelLower: String(r.label || '').toLowerCase(),
+          partyLower: String(r.party_name || '').toLowerCase(),
+          prefLower: pref.toLowerCase(),
+          prefecture: pref,
+        };
+      }
+      searchIndexCache.set(year, entries);
+      return true;
+    } catch {
+      searchIndexUnavailable.add(year);
+      return false;
+    } finally {
+      searchIndexPromises.delete(year);
+    }
+  })();
+
+  searchIndexPromises.set(year, task);
+  return task;
+}
+
+interface PendingFallbackSearch {
+  year: string;
+  trimmed: string;
+  qLower: string;
+  limit: number;
+  signal?: AbortSignal;
+  resolve: (rows: GraphNodeRow[]) => void;
+  reject: (err: unknown) => void;
+  cleanupAbort?: () => void;
+}
+
+let httpSearchInFlight = false;
+let pendingFallbackSearch: PendingFallbackSearch | null = null;
+
+async function drainFallbackSearchQueue(): Promise<void> {
+  if (httpSearchInFlight) return;
+  while (pendingFallbackSearch) {
+    const req = pendingFallbackSearch;
+    pendingFallbackSearch = null;
+    if (req.cleanupAbort) req.cleanupAbort();
+
+    if (req.signal?.aborted) {
+      req.reject(createAbortError());
+      continue;
+    }
+
+    const cacheKey = `${req.year}|${req.limit}|${req.qLower}`;
+    const cached = searchResultCache.get(cacheKey);
+    if (cached) {
+      req.resolve(cached);
+      continue;
+    }
+
+    httpSearchInFlight = true;
+    try {
+      const params = new URLSearchParams({
+        year: req.year,
+        q: req.trimmed,
+        limit: String(req.limit),
+      });
+      const res = await fetch(`/api/search?${params.toString()}`);
+      let rows: GraphNodeRow[] = [];
+      if (res.ok) {
+        const data = (await res.json()) as { results?: GraphNodeRow[] };
+        rows = data.results || [];
+        setSearchResultCache(cacheKey, rows);
+      }
+      if (req.signal?.aborted) {
+        req.reject(createAbortError());
+      } else {
+        req.resolve(rows);
+      }
+    } catch (err) {
+      req.reject(err);
+    } finally {
+      httpSearchInFlight = false;
+    }
+  }
+}
+
+function enqueueFallbackHttpSearch(
+  year: string,
+  trimmed: string,
+  qLower: string,
+  limit: number,
+  signal?: AbortSignal
+): Promise<GraphNodeRow[]> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  return new Promise<GraphNodeRow[]>((resolve, reject) => {
+    if (pendingFallbackSearch) {
+      const superseded = pendingFallbackSearch;
+      if (superseded.cleanupAbort) superseded.cleanupAbort();
+      superseded.reject(createAbortError());
+      pendingFallbackSearch = null;
+    }
+
+    const entry: PendingFallbackSearch = {
+      year,
+      trimmed,
+      qLower,
+      limit,
+      signal,
+      resolve,
+      reject,
+    };
+
+    if (signal) {
+      const onAbort = () => {
+        if (pendingFallbackSearch === entry) {
+          pendingFallbackSearch = null;
+          if (entry.cleanupAbort) entry.cleanupAbort();
+          reject(createAbortError());
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+    }
+
+    pendingFallbackSearch = entry;
+    void drainFallbackSearchQueue();
+  });
+}
+
+export function resetSearchClientState(): void {
+  searchIndexCache.clear();
+  searchIndexPromises.clear();
+  searchIndexUnavailable.clear();
+  searchResultCache.clear();
+  if (pendingFallbackSearch) {
+    if (pendingFallbackSearch.cleanupAbort) pendingFallbackSearch.cleanupAbort();
+    pendingFallbackSearch = null;
+  }
+  httpSearchInFlight = false;
+}
+
 export async function searchNodes(
   year: string,
   q: string,
   limit = 20,
   signal?: AbortSignal
 ): Promise<GraphNodeRow[]> {
-  if (!q.trim()) return [];
-  const params = new URLSearchParams({ year, q: q.trim(), limit: String(limit) });
-  const res = await fetch(`/api/search?${params.toString()}`, signal ? { signal } : undefined);
-  if (!res.ok) return [];
-  const data = (await res.json()) as { results?: GraphNodeRow[] };
-  return data.results || [];
+  const trimmed = q.trim();
+  if (!trimmed) return [];
+  if (signal?.aborted) throw createAbortError();
+
+  const qLower = trimmed.toLowerCase();
+  const cacheKey = `${year}|${limit}|${qLower}`;
+  const cached = searchResultCache.get(cacheKey);
+  if (cached) {
+    searchResultCache.delete(cacheKey);
+    searchResultCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  if (!searchIndexUnavailable.has(year)) {
+    if (!searchIndexCache.has(year)) {
+      await preloadSearchIndex(year);
+      if (signal?.aborted) throw createAbortError();
+    }
+    const entries = searchIndexCache.get(year);
+    if (entries) {
+      const hits: GraphNodeRow[] = [];
+      const hasZenkoku = trimmed.includes('全国');
+      for (let i = 0; i < entries.length && hits.length < limit; i++) {
+        const e = entries[i];
+        if (
+          e.labelLower.includes(qLower) ||
+          e.partyLower.includes(qLower) ||
+          e.prefLower.includes(qLower) ||
+          (hasZenkoku && e.prefecture === '総務省')
+        ) {
+          hits.push(e.row);
+        }
+      }
+      setSearchResultCache(cacheKey, hits);
+      return hits;
+    }
+  }
+
+  return enqueueFallbackHttpSearch(year, trimmed, qLower, limit, signal);
 }
 
 export async function fetchNodeNeighbors(
@@ -365,6 +646,99 @@ export function partitionDetailEdges(
   return { incoming, outgoing, affiliations };
 }
 
+function normalizeIncomingFlowLabel(rawCat: string): string {
+  const t = (rawCat || '').trim();
+  if (!t) return '';
+  if (
+    t === '個人' ||
+    t === '法人その他の団体' ||
+    t === '政治団体' ||
+    t === '法人・団体' ||
+    t === '企業・団体'
+  ) {
+    return '寄附';
+  }
+  return t;
+}
+
+function formatMergedOutgoingCategory(repCategory: string, totalTxCount: number): string {
+  const stripped = (repCategory || '')
+    .trim()
+    .replace(/\s+ほか\d+件(?=）$)/, '')
+    .replace(/\s+ほか\d+件$/, '');
+  if (!stripped) return totalTxCount > 1 ? `ほか${totalTxCount - 1}件` : '';
+  if (totalTxCount <= 1) return stripped;
+  if (stripped.endsWith('）')) {
+    return `${stripped.slice(0, -1)} ほか${totalTxCount - 1}件）`;
+  }
+  return `${stripped} ほか${totalTxCount - 1}件`;
+}
+
+export function aggregateCounterpartyFlows(
+  edges: readonly GraphEdgeRow[],
+  direction: 'incoming' | 'outgoing'
+): GraphEdgeRow[] {
+  const grouped = new Map<string, GraphEdgeRow[]>();
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    const key = direction === 'incoming' ? e.source_id : e.target_id;
+    let bucket = grouped.get(key);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(key, bucket);
+    }
+    bucket.push(e);
+  }
+
+  const merged: GraphEdgeRow[] = [];
+  for (const [, bucket] of grouped) {
+    if (bucket.length === 1 && direction === 'outgoing') {
+      merged.push(bucket[0]);
+      continue;
+    }
+    const sorted = [...bucket].sort((a, b) => Number(b.amount || 0) - Number(a.amount || 0));
+    const rep = sorted[0];
+    let totalAmount = 0;
+    let totalTxCount = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      totalAmount += Number(sorted[i].amount || 0);
+      totalTxCount += Math.max(1, Number(sorted[i].tx_count || 1));
+    }
+
+    let category = rep.category || '';
+    if (direction === 'incoming') {
+      const labels: string[] = [];
+      const seen = new Set<string>();
+      for (let i = 0; i < sorted.length; i++) {
+        const lbl = normalizeIncomingFlowLabel(sorted[i].category || '');
+        if (lbl && !seen.has(lbl)) {
+          seen.add(lbl);
+          labels.push(lbl);
+        }
+      }
+      category = labels.join('・');
+    } else {
+      category = formatMergedOutgoingCategory(rep.category || '', totalTxCount);
+    }
+
+    merged.push({
+      ...rep,
+      amount: totalAmount,
+      tx_count: totalTxCount,
+      category,
+    });
+  }
+
+  merged.sort((a, b) => {
+    const diff = Number(b.amount || 0) - Number(a.amount || 0);
+    if (diff !== 0) return diff;
+    const ak = direction === 'incoming' ? a.source_id : a.target_id;
+    const bk = direction === 'incoming' ? b.source_id : b.target_id;
+    return ak.localeCompare(bk);
+  });
+  return merged;
+}
+
 export interface OrgBalanceCheck {
   incomeSum: number;
   expenseSum: number;
@@ -378,8 +752,33 @@ export function checkOrganizationBalance(
   incoming: readonly GraphEdgeRow[],
   outgoing: readonly GraphEdgeRow[],
   otherIncomeAmount = 0,
-  otherExpenseAmount = 0
+  otherExpenseAmount = 0,
+  breakdown?: OrgCategoryBreakdown | null
 ): OrgBalanceCheck {
+  if (breakdown) {
+    const incomeSum =
+      Number(breakdown.dues_amount || 0) +
+      Number(breakdown.donation_individual || 0) +
+      Number(breakdown.donation_corp || 0) +
+      Number(breakdown.donation_political_org || 0) +
+      Number(breakdown.donation_anonymous || 0) +
+      Number(breakdown.business_income_total || 0) +
+      Number(breakdown.loan_income_total || 0) +
+      Number(breakdown.grant_income_total || 0) +
+      Number(breakdown.other_income_total || 0);
+    const expenseSum =
+      Number(breakdown.ordinary_expense_total || 0) + Number(breakdown.political_expense_total || 0);
+    const incomeMatches = Number(selectedNode.total_in || 0) === incomeSum;
+    const expenseMatches = Number(selectedNode.total_out || 0) === expenseSum;
+    return {
+      incomeSum,
+      expenseSum,
+      incomeMatches,
+      expenseMatches,
+      isConsistent: incomeMatches && expenseMatches,
+    };
+  }
+
   let incomingEdgeTotal = 0;
   for (let i = 0; i < incoming.length; i++) {
     incomingEdgeTotal += Number(incoming[i]?.amount || 0);

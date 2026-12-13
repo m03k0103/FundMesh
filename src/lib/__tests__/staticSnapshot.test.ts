@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  aggregateCounterpartyFlows,
   appendAll,
   checkOrganizationBalance,
   clearNeighborCache,
@@ -9,8 +10,11 @@ import {
   fetchSpatialTile,
   fetchTileIndex,
   getCachedNodeNeighbors,
+  isSearchIndexReady,
   mergeNeighborEdges,
   partitionDetailEdges,
+  preloadSearchIndex,
+  resetSearchClientState,
   searchNodes,
   unpackCompactGraph,
   type CompactGraphPayload,
@@ -415,8 +419,9 @@ describe('staticSnapshot helpers', () => {
     expect(expMismatch.isConsistent).toBe(false);
   });
 
-  it('caches fetchNodeNeighbors per year+nodeId and forwards AbortSignal on searchNodes', async () => {
+  it('caches fetchNodeNeighbors per year+nodeId and rejects pre-aborted searchNodes', async () => {
     clearNeighborCache();
+    resetSearchClientState();
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/api/node/')) {
@@ -431,10 +436,7 @@ describe('staticSnapshot helpers', () => {
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
       }
-      return new Response(JSON.stringify({ results: [] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return new Response(null, { status: 404 });
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -452,12 +454,269 @@ describe('staticSnapshot helpers', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
       const ctrl = new AbortController();
-      await searchNodes('R7', '自民', 10, ctrl.signal);
-      const lastCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1] as unknown[];
-      expect((lastCall[1] as { signal?: AbortSignal } | undefined)?.signal).toBe(ctrl.signal);
+      ctrl.abort();
+      await expect(searchNodes('R7', '自民', 10, ctrl.signal)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
     } finally {
       clearNeighborCache();
+      resetSearchClientState();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('searches chunked static search_index_R7 without calling /api/search and supports 全国/総務省 & limit', async () => {
+    resetSearchClientState();
+    const searchCols = [
+      'node_id',
+      'node_type',
+      'label',
+      'party_name',
+      'color',
+      'x',
+      'y',
+      'size',
+      'total_in',
+      'total_out',
+      'total_volume',
+      'lod_tier',
+      'org_category',
+      'prefecture',
+    ];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/data/search_index_R7.json') {
+        return new Response(
+          JSON.stringify({ fiscal_year: 'R7', chunks: ['search_index_R7_p1.json', 'search_index_R7_p2.json'] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === '/data/search_index_R7_p1.json') {
+        return new Response(
+          JSON.stringify({
+            fiscal_year: 'R7',
+            node_cols: searchCols,
+            nodes: [
+              [UID_ORG1, 'organization', '自由民主党本部', '自民', '#1E40AF', 1, 2, 10, 500, 300, 800, 1, '政党', '総務省'],
+              [UID_ORG2, 'organization', '自由民主党埼玉県支部', '自民', '#1E40AF', 2, 3, 8, 200, 100, 300, 1, '政党の支部', '埼玉県'],
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === '/data/search_index_R7_p2.json') {
+        return new Response(
+          JSON.stringify({
+            fiscal_year: 'R7',
+            node_cols: searchCols,
+            nodes: [
+              [UID_CORP1, 'corp', '自由株式会社', '', '#F59E0B', 4, 5, 5, 0, 100, 100, 2, '', '東京都'],
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      expect(isSearchIndexReady('R7')).toBe(false);
+      const ok = await preloadSearchIndex('R7');
+      expect(ok).toBe(true);
+      expect(isSearchIndexReady('R7')).toBe(true);
+
+      const hitsAll = await searchNodes('R7', '自由', 10);
+      expect(hitsAll.map((h) => h.node_id)).toEqual([UID_ORG1, UID_ORG2, UID_CORP1]);
+
+      const hitsLimited = await searchNodes('R7', '自由', 2);
+      expect(hitsLimited).toHaveLength(2);
+
+      const hitsZenkoku = await searchNodes('R7', '全国', 10);
+      expect(hitsZenkoku.map((h) => h.node_id)).toEqual([UID_ORG1]);
+
+      // Cached result + static index: only the 3 static index fetches ran, zero /api/search calls
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      resetSearchClientState();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('falls back to single-flight coalesced /api/search when static search_index is 404', async () => {
+    resetSearchClientState();
+    let resolveFirst!: (res: Response) => void;
+    let apiSearchCalls = 0;
+    const calledUrls: string[] = [];
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url === '/data/search_index_R7.json') {
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+      apiSearchCalls += 1;
+      if (apiSearchCalls === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                fiscal_year: 'R7',
+                node_id: UID_ORG2,
+                node_type: 'organization',
+                label: '最終クエリ団体',
+                party_name: '',
+                color: '#64748B',
+                x: 0,
+                y: 0,
+                size: 5,
+                total_in: 100,
+                total_out: 0,
+                total_volume: 100,
+                lod_tier: 1,
+                org_category: 'その他の政治団体',
+                prefecture: '東京都',
+                occupation: '',
+                diet_member_id: '',
+                house: '',
+                source_pdf_name: '',
+                source_pdf_url: '',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const p1 = searchNodes('R7', '自', 10);
+      // Wait for preloadSearchIndex 404 to finish and first /api/search to become in-flight
+      await vi.waitFor(() => expect(apiSearchCalls).toBe(1));
+
+      const p2 = searchNodes('R7', '自民', 10);
+      const p3 = searchNodes('R7', '最終', 10);
+
+      // Still only 1 /api/search in flight; p2 must be rejected as superseded
+      expect(apiSearchCalls).toBe(1);
+      await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
+
+      resolveFirst(new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      expect(await p1).toEqual([]);
+      const r3 = await p3;
+      expect(r3.map((n) => n.node_id)).toEqual([UID_ORG2]);
+      expect(apiSearchCalls).toBe(2);
+      expect(calledUrls.some((u) => decodeURIComponent(u).includes('q=自民'))).toBe(false);
+    } finally {
+      resetSearchClientState();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('aggregateCounterpartyFlows merges income and expense edges per counterparty with purpose labels', () => {
+    const mkEdge = (
+      edge_id: string,
+      source_id: string,
+      target_id: string,
+      edge_type: 'income' | 'expense',
+      amount: number,
+      tx_count: number,
+      category: string
+    ) => ({
+      fiscal_year: 'R7',
+      edge_id,
+      source_id,
+      target_id,
+      edge_type,
+      amount,
+      tx_count,
+      lod_tier: 1,
+      category,
+      source_pdf_name: '',
+      source_pdf_url: '',
+      report_uid: 586,
+    });
+
+    const incMerged = aggregateCounterpartyFlows(
+      [
+        mkEdge('e1', UID_CORP1, UID_ORG1, 'income', 1_000_000, 1, '法人その他の団体'),
+        mkEdge('e2', UID_CORP1, UID_ORG1, 'income', 500_000, 2, '政治資金パーティー対価'),
+        mkEdge('e3', UID_ORG2, UID_ORG1, 'income', 2_000_000, 3, '交付金'),
+      ],
+      'incoming'
+    );
+    expect(incMerged.map((e) => [e.source_id, e.amount, e.tx_count, e.category])).toEqual([
+      [UID_ORG2, 2_000_000, 3, '交付金'],
+      [UID_CORP1, 1_500_000, 3, '寄附・政治資金パーティー対価'],
+    ]);
+
+    const expMerged = aggregateCounterpartyFlows(
+      [
+        mkEdge('ex1', UID_ORG1, UID_CORP2, 'expense', 150_000, 12, '経常経費/光熱水費（電気料金(事務所・1月分) ほか11件）'),
+        mkEdge('ex2', UID_ORG1, UID_CORP2, 'expense', 30_000, 1, '経常経費/事務所費（口座振替手数料）'),
+        mkEdge('ex3', UID_ORG1, UID_CORP3, 'expense', 400_000, 1, '政治活動費/組織活動費（会場借上料）'),
+      ],
+      'outgoing'
+    );
+    expect(expMerged.map((e) => [e.target_id, e.amount, e.tx_count, e.category])).toEqual([
+      [UID_CORP3, 400_000, 1, '政治活動費/組織活動費（会場借上料）'],
+      [UID_CORP2, 180_000, 13, '経常経費/光熱水費（電気料金(事務所・1月分) ほか12件）'],
+    ]);
+  });
+
+  it('checkOrganizationBalance verifies breakdown totals against total_in and total_out', () => {
+    const orgNode = {
+      fiscal_year: 'R7',
+      node_id: UID_ORG1,
+      node_type: 'organization' as const,
+      label: '自由民主党兵庫県第三選挙区支部',
+      party_name: '自民',
+      color: '#3CA324',
+      x: 0,
+      y: 0,
+      size: 6,
+      total_in: 84_983_338,
+      total_out: 52_046_371,
+      total_volume: 137_029_709,
+      lod_tier: 1,
+      org_category: '政党の支部',
+      prefecture: '兵庫県',
+      occupation: '',
+      diet_member_id: '',
+      house: '',
+      source_pdf_name: '',
+      source_pdf_url: '',
+      report_uid: 586,
+    };
+    const exactBd = {
+      dues_amount: 896_400,
+      donation_individual: 0,
+      donation_corp: 10_774_000,
+      donation_political_org: 0,
+      donation_anonymous: 0,
+      business_income_total: 58_068_010,
+      loan_income_total: 0,
+      grant_income_total: 14_899_007,
+      other_income_total: 345_921,
+      ordinary_expense_total: 26_198_332,
+      political_expense_total: 25_848_039,
+    };
+    const okRes = checkOrganizationBalance(orgNode, [], [], 0, 0, exactBd);
+    expect(okRes.incomeSum).toBe(84_983_338);
+    expect(okRes.expenseSum).toBe(52_046_371);
+    expect(okRes.isConsistent).toBe(true);
+
+    const badRes = checkOrganizationBalance(orgNode, [], [], 0, 0, {
+      ...exactBd,
+      ordinary_expense_total: 17_093_676,
+    });
+    expect(badRes.incomeMatches).toBe(true);
+    expect(badRes.expenseMatches).toBe(false);
+    expect(badRes.isConsistent).toBe(false);
   });
 });

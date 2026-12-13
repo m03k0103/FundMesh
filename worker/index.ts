@@ -44,6 +44,20 @@ const STATIC_EDGE_COLS = [
   'report_uid',
 ] as const;
 
+const ORG_BREAKDOWN_COLS = [
+  'dues_amount',
+  'donation_individual',
+  'donation_corp',
+  'donation_political_org',
+  'donation_anonymous',
+  'business_income_total',
+  'loan_income_total',
+  'grant_income_total',
+  'other_income_total',
+  'ordinary_expense_total',
+  'political_expense_total',
+] as const;
+
 const ALLOWED_ISSUE_TYPES = new Set(['amount_error', 'merge_error', 'category_error', 'other']);
 const ALLOWED_FEEDBACK_STATUSES = new Set(['open', 'resolved']);
 
@@ -113,13 +127,21 @@ function unpackBundleJson(rawJson: string) {
     unknown[][],
     number,
     number,
+    unknown[]?,
   ];
   const node = Array.isArray(parsed[0]) ? mapTuple(STATIC_NODE_COLS, parsed[0]) : null;
   const neighbors = Array.isArray(parsed[1]) ? parsed[1].map((r) => mapTuple(STATIC_NODE_COLS, r)) : [];
   const edges = Array.isArray(parsed[2]) ? parsed[2].map((r) => mapTuple(STATIC_EDGE_COLS, r)) : [];
   const other_income_amount = Number(parsed[3]) || 0;
   const other_expense_amount = Number(parsed[4]) || 0;
-  return { node, neighbors, edges, other_income_amount, other_expense_amount };
+  let breakdown: Record<string, number> | null = null;
+  if (parsed.length >= 6 && Array.isArray(parsed[5])) {
+    breakdown = {};
+    for (let i = 0; i < ORG_BREAKDOWN_COLS.length; i++) {
+      breakdown[ORG_BREAKDOWN_COLS[i]] = Number(parsed[5][i]) || 0;
+    }
+  }
+  return { node, neighbors, edges, other_income_amount, other_expense_amount, breakdown };
 }
 
 function nullableText(v: unknown): string | null {
@@ -153,7 +175,7 @@ export default {
           env.DB.prepare(
             `SELECT party_name, color, COUNT(*) AS node_count, SUM(total_volume) AS volume
              FROM entity_search
-             WHERE node_type = 'organization' AND party_name != ''
+             WHERE node_type = 'organization' AND party_name NOT IN ('', '無所属', 'その他')
              GROUP BY party_name, color
              ORDER BY volume DESC`
           ).all(),
@@ -263,6 +285,7 @@ export default {
           edges: [],
           other_income_amount: 0,
           other_expense_amount: 0,
+          breakdown: null,
         });
       }
 

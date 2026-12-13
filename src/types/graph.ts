@@ -103,12 +103,27 @@ export interface ViewportState {
   ratio: number;
 }
 
+export interface OrgCategoryBreakdown {
+  dues_amount: number;
+  donation_individual: number;
+  donation_corp: number;
+  donation_political_org: number;
+  donation_anonymous: number;
+  business_income_total: number;
+  loan_income_total: number;
+  grant_income_total: number;
+  other_income_total: number;
+  ordinary_expense_total: number;
+  political_expense_total: number;
+}
+
 export interface NodeNeighborsResponse {
   node: GraphNodeRow | null;
   neighbors: GraphNodeRow[];
   edges: GraphEdgeRow[];
   other_income_amount?: number;
   other_expense_amount?: number;
+  breakdown?: OrgCategoryBreakdown | null;
 }
 
 export type FeedbackIssueType = 'amount_error' | 'merge_error' | 'category_error' | 'other';
