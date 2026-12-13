@@ -37,13 +37,13 @@ def main() -> None:
     parser.add_argument('--years', default='R7')
     args = parser.parse_args()
 
-    db_path, palette_path = ex.resolve_giin_paths()
-    palette = ex.load_giin_party_colors(palette_path)
+    db_path = ex.resolve_public_db_path()
     conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
     metas: List[Dict[str, Any]] = []
     all_nodes: List[Dict[str, Any]] = []
     all_edges: List[Dict[str, Any]] = []
     try:
+        palette = ex.load_party_colors_from_db(conn)
         for fy in [y.strip() for y in args.years.split(',') if y.strip()]:
             m, n, e = ex.build_graph_for_year(conn, fy, anonymize_individuals=True, palette_colors=palette)
             metas.append(m)
