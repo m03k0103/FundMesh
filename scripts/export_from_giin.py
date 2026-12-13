@@ -49,54 +49,48 @@ def resolve_giin_dir(giin_dir: Optional[str] = None) -> str:
     return os.path.abspath(os.path.join(os.path.dirname(BASE_DIR), 'Giin'))
 
 
-def resolve_giin_paths(
+def resolve_public_db_path(
     giin_dir: Optional[str] = None,
     db_path: Optional[str] = None,
-    palette_path: Optional[str] = None,
-) -> Tuple[str, str]:
-    """公開用 SQLite DB と party_colors.js のパスを解決する。"""
+) -> str:
+    """Data Platform 公開用 SQLite DB (political_funds_public.db) のパスを解決する。"""
+    if db_path and str(db_path).strip():
+        return os.path.abspath(os.path.expanduser(str(db_path).strip()))
     base = resolve_giin_dir(giin_dir)
-    resolved_db = (
-        os.path.abspath(os.path.expanduser(str(db_path).strip()))
-        if db_path and str(db_path).strip()
-        else os.path.join(base, 'data', 'political_funds_public.db')
-    )
-    resolved_palette = (
-        os.path.abspath(os.path.expanduser(str(palette_path).strip()))
-        if palette_path and str(palette_path).strip()
-        else os.path.join(base, 'party_colors.js')
-    )
-    return resolved_db, resolved_palette
+    return os.path.join(base, 'data', 'political_funds_public.db')
 
 
 DEFAULT_GIIN_DIR = resolve_giin_dir()
-DEFAULT_GIIN_PUBLIC_DB, DEFAULT_GIIN_PALETTE_JS = resolve_giin_paths()
+DEFAULT_GIIN_PUBLIC_DB = resolve_public_db_path()
 
 
-def load_giin_party_colors(palette_path: Optional[str] = None) -> Dict[str, str]:
-    """Giin の party_colors.js（唯一のカラーパレット定義）から政党色を引き継ぐ（不在・解析失敗時は即停止）。"""
-    if palette_path is None:
-        _, palette_path = resolve_giin_paths()
-    if not palette_path or not os.path.exists(palette_path):
-        raise FileNotFoundError(
-            f"[FAIL-FAST] Required party_colors.js not found: {palette_path}"
-        )
-    with open(palette_path, 'r', encoding='utf-8') as f:
-        raw = f.read()
-    m = re.search(r'window\.PARTY_COLOR_MAP\s*=\s*(\{.*?\})\s*;', raw, re.DOTALL)
-    if not m:
-        raise RuntimeError(
-            f"[FAIL-FAST] window.PARTY_COLOR_MAP not found in: {palette_path}"
-        )
-    data = json.loads(m.group(1))
-    if not isinstance(data, dict) or not data:
-        raise RuntimeError(
-            f"[FAIL-FAST] window.PARTY_COLOR_MAP is empty or invalid in: {palette_path}"
-        )
-    return {str(k): str(v) for k, v in data.items()}
-
-
-PARTY_COLORS: Dict[str, str] = load_giin_party_colors()
+def load_party_colors_from_db(conn: sqlite3.Connection) -> Dict[str, str]:
+    """公開用 SQLite DB の parties テーブル (party_name / official_name / color_hex) から政党カラーを読み込む（未定義時は即停止）。"""
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
+    if 'color_hex' not in cols:
+        raise RuntimeError("[FAIL-FAST] Required column 'color_hex' missing in parties table.")
+    full_col = 'official_name' if 'official_name' in cols else ('party_full_name' if 'party_full_name' in cols else None)
+    select_fields = ['party_name', 'color_hex']
+    if full_col:
+        select_fields.append(f'{full_col} AS party_full_name')
+    rows = conn.execute(f"SELECT {', '.join(select_fields)} FROM parties").fetchall()
+    color_map: Dict[str, str] = {}
+    for row in rows:
+        if isinstance(row, sqlite3.Row):
+            short = (row['party_name'] or '').strip()
+            c_hex = (row['color_hex'] or '').strip()
+            full = (row['party_full_name'] or '').strip() if full_col else ''
+        else:
+            short = (row[0] or '').strip()
+            c_hex = (row[1] or '').strip()
+            full = (row[2] or '').strip() if (full_col and len(row) > 2) else ''
+        if short and c_hex:
+            color_map[short] = c_hex
+            if full:
+                color_map[full] = c_hex
+    if not color_map:
+        raise RuntimeError("[FAIL-FAST] No party color_hex rows found in parties table.")
+    return color_map
 
 
 REQUIRED_GIIN_TABLES: Tuple[str, ...] = (
@@ -221,10 +215,6 @@ def normalize_org_name(name: str) -> str:
     """分割PDFサフィックス（例: '（１０／１１）〔支出(6)〕'）を除去して団体名を正規化する。"""
     cleaned = SPLIT_PDF_RE.sub('', name or '')
     return re.sub(r'\s+', ' ', cleaned).strip()
-
-
-def party_color(party: str) -> str:
-    return PARTY_COLORS.get((party or '').strip(), '#64748B')
 
 
 def _stable_angle(key: str) -> float:
@@ -832,7 +822,9 @@ def build_graph_for_year(
 
     # Load formal party names, colors, and dedicated party unique_entity_id from parties table
     formal_party_map = dict(PARTY_FORMAL_NAMES)
-    party_color_map = dict(palette_colors if palette_colors is not None else PARTY_COLORS)
+    party_color_map: Dict[str, str] = (
+        dict(palette_colors) if palette_colors is not None else load_party_colors_from_db(conn)
+    )
     if not party_color_map:
         raise RuntimeError("[FAIL-FAST] Empty party_color_map in build_graph_for_year().")
     cols = {r[1] for r in conn.execute('PRAGMA table_info(parties)').fetchall()}
@@ -2348,8 +2340,7 @@ def main():
         default=None,
         help='Giin（データ基盤）ディレクトリパス（未指定時は環境変数 GIIN_DIR または兄弟フォルダ ../Giin）',
     )
-    parser.add_argument('--db', default=None, help='Giin公開SQLite DBパス（未指定時は <giin-dir>/data/political_funds_public.db）')
-    parser.add_argument('--palette', default=None, help='party_colors.js パス（未指定時は <giin-dir>/party_colors.js）')
+    parser.add_argument('--db', default=None, help='Data Platform 公開SQLite DBパス（未指定時は <giin-dir>/data/political_funds_public.db）')
     parser.add_argument('--target', choices=['local', 'public'], default='public', help='出力ターゲット (local=実名, public=全個人匿名)')
     parser.add_argument('--out-dir', default=None, help='SQLバッチ出力先ディレクトリ')
     parser.add_argument('--static-dir', default=None, help='静的JSONスナップショット出力先ディレクトリ（未指定時は public/data）')
@@ -2359,7 +2350,7 @@ def main():
     parser.add_argument('--years', default='R7', help='対象年度カンマ区切り')
     args = parser.parse_args()
 
-    db_path, palette_path = resolve_giin_paths(args.giin_dir, args.db, args.palette)
+    db_path = resolve_public_db_path(args.giin_dir, args.db)
     if not os.path.exists(db_path):
         print(
             f'[エラー] 公開DBが見つかりません: {db_path}\n'
@@ -2368,7 +2359,6 @@ def main():
         )
         sys.exit(1)
 
-    palette_colors = load_giin_party_colors(palette_path)
     anonymize_individuals = args.target == 'public'
     default_batch_sub = f'seed_batches_{args.target}_diff' if args.diff else f'seed_batches_{args.target}'
     out_dir = args.out_dir or os.path.join(BASE_DIR, 'migrations', default_batch_sub)
@@ -2379,6 +2369,7 @@ def main():
     metas, all_nodes, all_edges = [], [], []
     redirects: Dict[str, str] = {}
     try:
+        palette_colors = load_party_colors_from_db(conn)
         for fy in [y.strip() for y in args.years.split(',') if y.strip()]:
             meta, nodes, edges = build_graph_for_year(
                 conn,

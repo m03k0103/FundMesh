@@ -173,10 +173,10 @@ def _create_mock_giin_db() -> sqlite3.Connection:
     conn.executemany(
         'INSERT INTO parties VALUES (?, ?, ?, ?)',
         [
-            (UID_PARTY_JIMIN, '自民', '自由民主党', ''),
-            (UID_PARTY_ISHIN, '維新', '日本維新の会', ''),
-            (UID_PARTY_RIKKEN, '立憲', '立憲民主党', ''),
-            (UID_PARTY_IND, '無所属', '無所属', ''),
+            (UID_PARTY_JIMIN, '自民', '自由民主党', '#D32F2F'),
+            (UID_PARTY_ISHIN, '維新', '日本維新の会', '#6FBA2C'),
+            (UID_PARTY_RIKKEN, '立憲', '立憲民主党', '#1565C0'),
+            (UID_PARTY_IND, '無所属', '無所属', '#64748B'),
         ],
     )
     conn.executemany(
@@ -369,19 +369,30 @@ class ExportFromGiinTest(unittest.TestCase):
                 self.assertEqual(export_from_giin.resolve_giin_dir(), os.path.abspath(env_dir))
                 self.assertEqual(export_from_giin.resolve_giin_dir(arg_dir), os.path.abspath(arg_dir))
 
-    def test_resolve_giin_paths_and_load_palette_from_giin_dir(self):
+    def test_resolve_public_db_path_and_load_party_colors_from_db(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            palette_file = os.path.join(tmpdir, 'party_colors.js')
-            with open(palette_file, 'w', encoding='utf-8') as f:
-                f.write('window.PARTY_COLOR_MAP = {"自民": "#112233", "立憲": "#445566"};\n')
-
             with mock.patch.dict(os.environ, {'GIIN_DIR': tmpdir}, clear=False):
-                db_path, pal_path = export_from_giin.resolve_giin_paths()
+                db_path = export_from_giin.resolve_public_db_path()
                 self.assertEqual(db_path, os.path.join(os.path.abspath(tmpdir), 'data', 'political_funds_public.db'))
-                self.assertEqual(pal_path, os.path.abspath(palette_file))
-                colors = export_from_giin.load_giin_party_colors()
+
+            conn = sqlite3.connect(':memory:')
+            conn.row_factory = sqlite3.Row
+            try:
+                _init_ssot_public_schema(conn)
+                conn.executemany(
+                    'INSERT INTO parties VALUES (?, ?, ?, ?)',
+                    [
+                        (UID_PARTY_JIMIN, '自民', '自由民主党', '#112233'),
+                        (UID_PARTY_RIKKEN, '立憲', '立憲民主党', '#445566'),
+                    ],
+                )
+                colors = export_from_giin.load_party_colors_from_db(conn)
                 self.assertEqual(colors.get('自民'), '#112233')
+                self.assertEqual(colors.get('自由民主党'), '#112233')
                 self.assertEqual(colors.get('立憲'), '#445566')
+                self.assertEqual(colors.get('立憲民主党'), '#445566')
+            finally:
+                conn.close()
 
     def test_write_static_snapshots_excludes_other_and_anonymizes_public(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -698,7 +709,7 @@ def _create_entity_unified_db() -> sqlite3.Connection:
     conn.executemany('INSERT INTO prefectures VALUES (?, ?)', [('13', '東京都'), ('27', '大阪府')])
     conn.executemany(
         'INSERT INTO parties VALUES (?, ?, ?, ?)',
-        [(UID_PARTY_JIMIN, '自民', '自由民主党', ''), (UID_PARTY_ISHIN, '維新', '日本維新の会', '')],
+        [(UID_PARTY_JIMIN, '自民', '自由民主党', '#D32F2F'), (UID_PARTY_ISHIN, '維新', '日本維新の会', '#6FBA2C')],
     )
     conn.executemany(
         'INSERT INTO entities VALUES (?, ?, ?, ?, ?)',
@@ -899,16 +910,22 @@ class KeyContractTest(unittest.TestCase):
 
 
 class FailFastGuardsTest(unittest.TestCase):
-    def test_load_giin_party_colors_fails_fast_when_missing_or_invalid(self):
-        with self.assertRaises(FileNotFoundError):
-            export_from_giin.load_giin_party_colors('/nonexistent/party_colors.js')
-
-        with tempfile.TemporaryDirectory() as tmpd:
-            bad_js = os.path.join(tmpd, 'party_colors.js')
-            with open(bad_js, 'w', encoding='utf-8') as f:
-                f.write('// invalid content without map\n')
+    def test_load_party_colors_from_db_fails_fast_when_missing_or_empty(self):
+        conn = sqlite3.connect(':memory:')
+        try:
+            conn.execute('CREATE TABLE parties (unique_entity_id TEXT PRIMARY KEY, party_name TEXT)')
             with self.assertRaises(RuntimeError):
-                export_from_giin.load_giin_party_colors(bad_js)
+                export_from_giin.load_party_colors_from_db(conn)
+        finally:
+            conn.close()
+
+        conn2 = sqlite3.connect(':memory:')
+        try:
+            _init_ssot_public_schema(conn2)
+            with self.assertRaises(RuntimeError):
+                export_from_giin.load_party_colors_from_db(conn2)
+        finally:
+            conn2.close()
 
     def test_validate_giin_public_db_schema_fails_fast_on_missing_tables(self):
         conn = sqlite3.connect(':memory:')
