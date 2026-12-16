@@ -33,7 +33,6 @@ const INITIAL_FILTERS: FilterState = {
   minAmount: 0,
   showIndividuals: true,
   showEdges: true,
-  showAffiliations: true,
   flowFilter: 'all',
   expenseCategoryFilter: 'all',
 };
