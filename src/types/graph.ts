@@ -153,7 +153,6 @@ export interface FilterState {
   minAmount: number;
   showIndividuals: boolean;
   showEdges: boolean;
-  showAffiliations: boolean;
   flowFilter: 'all' | 'income' | 'expense';
   expenseCategoryFilter: ExpenseCategoryFilter;
 }
