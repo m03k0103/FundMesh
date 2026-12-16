@@ -150,6 +150,7 @@ export class GraphSourceManager {
       for (let i = 0; i < edges.length; i++) {
         const e = edges[i];
         if (!e || !e.edge_id) continue;
+        if (e.edge_type === 'affiliation') continue;
         if (e.source_id.endsWith('#other_in') || e.target_id.endsWith('#other_out')) continue;
         if (!this.graph.hasNode(e.source_id) || !this.graph.hasNode(e.target_id)) continue;
 

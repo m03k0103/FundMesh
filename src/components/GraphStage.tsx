@@ -186,7 +186,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         }
 
         if (raw) {
-          if (!f.showAffiliations && raw.edge_type === 'affiliation') {
+          if (raw.edge_type === 'affiliation') {
             res.hidden = true;
             return res;
           }
