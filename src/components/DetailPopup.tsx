@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check, AlertTriangle, Building2, Search } from 'lucide-react';
+import { X, ArrowDownLeft, ArrowUpRight, ArrowLeft, ArrowRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check, AlertTriangle, Building2, Search } from 'lucide-react';
 import type { FeedbackIssueType, GraphEdgeRow, GraphNodeRow, OcrFeedbackItem, OrgCategoryBreakdown } from '../types/graph';
 import {
   aggregateCounterpartyFlows,
@@ -11,7 +11,7 @@ import {
   partitionDetailEdges,
   updateOcrFeedbackStatus,
 } from '../lib/api';
-import { formatPrefectureDisplay, formatYen, getEdgeTypeLabel, getNodeTypeLabel, getNtaCorporateUrl, getPartyFormalName } from '../lib/format';
+import { formatPrefectureDisplay, formatYen, formatYenCompact, getEdgeTypeLabel, getNodeTypeLabel, getNtaCorporateUrl, getPartyFormalName } from '../lib/format';
 
 function isSafeHttpUrl(url: string | undefined): url is string {
   return Boolean(url && /^https?:\/\//i.test(url));
@@ -27,6 +27,11 @@ interface DetailPopupProps {
   breakdown?: OrgCategoryBreakdown | null;
   isLoadingNeighbors: boolean;
   topOffset?: number;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onGoBack?: () => void;
+  onGoForward?: () => void;
+  onHoverPeer?: (nodeId: string | null) => void;
   onClose: () => void;
   onFocusNode: (nodeId: string) => void;
 }
@@ -41,6 +46,11 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   breakdown = null,
   isLoadingNeighbors,
   topOffset = 136,
+  canGoBack = false,
+  canGoForward = false,
+  onGoBack,
+  onGoForward,
+  onHoverPeer,
   onClose,
   onFocusNode,
 }) => {
@@ -56,6 +66,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   const [incomingFilter, setIncomingFilter] = useState('');
   const [outgoingFilter, setOutgoingFilter] = useState('');
   const [affiliationsFilter, setAffiliationsFilter] = useState('');
+  const [showZeroIncomeRows, setShowZeroIncomeRows] = useState(false);
+  const [showZeroExpenseRows, setShowZeroExpenseRows] = useState(false);
 
   useEffect(() => {
     setIncomingLimit(DEFAULT_LIST_LIMIT);
@@ -64,7 +76,16 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
     setIncomingFilter('');
     setOutgoingFilter('');
     setAffiliationsFilter('');
-  }, [selectedNode?.node_id]);
+    setShowZeroIncomeRows(false);
+    setShowZeroExpenseRows(false);
+    onHoverPeer?.(null);
+  }, [selectedNode?.node_id, onHoverPeer]);
+
+  useEffect(() => {
+    return () => {
+      onHoverPeer?.(null);
+    };
+  }, [onHoverPeer]);
 
   useEffect(() => {
     if (!isLocalHost || !selectedNode) {
@@ -92,9 +113,15 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
     const tgt = getNodeById(selectedEdge.target_id);
     return (
       <aside
-        className="fixed right-4 z-40 w-80 sm:w-96 glass-panel rounded-2xl p-4 shadow-2xl overflow-y-auto"
-        style={{ top: `${topOffset}px`, maxHeight: `calc(100vh - ${topOffset + 16}px)` }}
+        className="detail-popup-sheet glass-panel rounded-2xl p-4 shadow-2xl overflow-y-auto"
+        style={
+          {
+            '--detail-top': `${topOffset}px`,
+            '--detail-max-h': `calc(100vh - ${topOffset + 16}px)`,
+          } as React.CSSProperties
+        }
       >
+        <div className="sm:hidden w-10 h-1 rounded-full bg-slate-400/50 mx-auto mb-2.5" />
         <div className="flex items-start justify-between gap-2 mb-3">
           <div>
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400">
@@ -236,11 +263,30 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
       })
     : affiliations;
 
+  const incomeBreakdownTotal = incomeBreakdownRows.reduce((s, r) => s + Math.max(0, r.amount), 0);
+  const expenseBreakdownTotal = expenseBreakdownRows.reduce((s, r) => s + Math.max(0, r.amount), 0);
+  const zeroIncomeRowCount = incomeBreakdownRows.filter((r) => r.amount === 0).length;
+  const zeroExpenseRowCount = expenseBreakdownRows.filter((r) => r.amount === 0).length;
+  const visibleIncomeRows =
+    showZeroIncomeRows || zeroIncomeRowCount === incomeBreakdownRows.length
+      ? incomeBreakdownRows
+      : incomeBreakdownRows.filter((r) => r.amount !== 0);
+  const visibleExpenseRows =
+    showZeroExpenseRows || zeroExpenseRowCount === expenseBreakdownRows.length
+      ? expenseBreakdownRows
+      : expenseBreakdownRows.filter((r) => r.amount !== 0);
+
   return (
     <aside
-      className="fixed right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl overflow-y-auto"
-      style={{ top: `${topOffset}px`, maxHeight: `calc(100vh - ${topOffset + 16}px)` }}
+      className="detail-popup-sheet glass-panel rounded-2xl p-4 shadow-2xl overflow-y-auto"
+      style={
+        {
+          '--detail-top': `${topOffset}px`,
+          '--detail-max-h': `calc(100vh - ${topOffset + 16}px)`,
+        } as React.CSSProperties
+      }
     >
+      <div className="sm:hidden w-10 h-1 rounded-full bg-slate-400/50 mx-auto mb-2.5" />
       <div className="flex items-start justify-between gap-2 mb-3">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -283,7 +329,33 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             </div>
           )}
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
+          {onGoBack && (
+            <button
+              id="detail-nav-back"
+              type="button"
+              onClick={onGoBack}
+              disabled={!canGoBack}
+              title="前のノードに戻る"
+              aria-label="戻る"
+              className="p-1.5 rounded-lg hover:bg-slate-500/20 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
+          {onGoForward && (
+            <button
+              id="detail-nav-forward"
+              type="button"
+              onClick={onGoForward}
+              disabled={!canGoForward}
+              title="次のノードへ進む"
+              aria-label="進む"
+              className="p-1.5 rounded-lg hover:bg-slate-500/20 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+            >
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onFocusNode(selectedNode.node_id)}
@@ -364,6 +436,9 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             )}
           </div>
           <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_in)}</div>
+          {Number(selectedNode.total_in) >= 10_000_000 && (
+            <div className="text-[10px] opacity-70 font-mono">約 {formatYenCompact(selectedNode.total_in)}</div>
+          )}
         </div>
         <div className="p-2.5 rounded-xl" style={{ backgroundColor: 'var(--bg-subtle)' }}>
           <div className="text-[11px] flex items-center justify-between gap-1" style={{ color: 'var(--expense-color)' }}>
@@ -385,6 +460,9 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             )}
           </div>
           <div className="text-sm font-bold font-mono mt-0.5">{formatYen(selectedNode.total_out)}</div>
+          {Number(selectedNode.total_out) >= 10_000_000 && (
+            <div className="text-[10px] opacity-70 font-mono">約 {formatYenCompact(selectedNode.total_out)}</div>
+          )}
         </div>
       </div>
 
@@ -423,18 +501,48 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             <div className="text-[11px] opacity-70 text-right">詳細フローを同期中...</div>
           )}
 
-          {/* Income category breakdown (organization only) */}
+          {/* Income category breakdown (organization & party) */}
           {isOrgNode && breakdown && (
-            <div className="p-2.5 rounded-xl space-y-1" style={{ backgroundColor: 'var(--bg-subtle)' }}>
-              <div className="font-bold text-[11px] mb-1" style={{ color: 'var(--income-color)' }}>
-                収入内訳
+            <div className="p-2.5 rounded-xl space-y-1.5" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[11px]" style={{ color: 'var(--income-color)' }}>
+                  収入内訳
+                </span>
+                {zeroIncomeRowCount > 0 && zeroIncomeRowCount < incomeBreakdownRows.length && (
+                  <button
+                    id="detail-toggle-zero-income"
+                    type="button"
+                    onClick={() => setShowZeroIncomeRows((v) => !v)}
+                    className="text-[10px] opacity-70 hover:opacity-100 underline cursor-pointer"
+                  >
+                    {showZeroIncomeRows ? '0円項目を隠す' : `0円項目 (${zeroIncomeRowCount}件) を表示`}
+                  </button>
+                )}
               </div>
-              {incomeBreakdownRows.map((row) => (
-                <div key={row.label} className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="opacity-85 truncate">{row.label}</span>
-                  <span className="font-mono shrink-0">{formatYen(row.amount)}</span>
-                </div>
-              ))}
+              {visibleIncomeRows.map((row) => {
+                const pct = incomeBreakdownTotal > 0 ? (Math.max(0, row.amount) / incomeBreakdownTotal) * 100 : 0;
+                return (
+                  <div key={row.label} className={`space-y-0.5 text-[11px] ${row.amount === 0 ? 'opacity-50' : ''}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="opacity-85 truncate">{row.label}</span>
+                      <span className="font-mono shrink-0">
+                        {formatYen(row.amount)}
+                        {incomeBreakdownTotal > 0 && row.amount > 0 && (
+                          <span className="text-[10px] opacity-65 ml-1">({pct.toFixed(1)}%)</span>
+                        )}
+                      </span>
+                    </div>
+                    {incomeBreakdownTotal > 0 && (
+                      <div className="h-[3px] w-full rounded-full bg-slate-500/15 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-300"
+                          style={{ width: `${Math.min(100, pct)}%`, backgroundColor: 'var(--income-color)' }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -486,6 +594,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
                       <button
                         key={e.edge_id}
                         type="button"
+                        onMouseEnter={() => onHoverPeer?.(e.source_id)}
+                        onMouseLeave={() => onHoverPeer?.(null)}
                         onClick={() => onFocusNode(e.source_id)}
                         className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-blue-500/10 flex items-center justify-between gap-2 cursor-pointer"
                         style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -525,18 +635,48 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
             )}
           </div>
 
-          {/* Expense category breakdown (organization only) */}
+          {/* Expense category breakdown (organization & party) */}
           {isOrgNode && breakdown && (
-            <div className="p-2.5 rounded-xl space-y-1" style={{ backgroundColor: 'var(--bg-subtle)' }}>
-              <div className="font-bold text-[11px] mb-1" style={{ color: 'var(--expense-color)' }}>
-                支出内訳
+            <div className="p-2.5 rounded-xl space-y-1.5" style={{ backgroundColor: 'var(--bg-subtle)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[11px]" style={{ color: 'var(--expense-color)' }}>
+                  支出内訳
+                </span>
+                {zeroExpenseRowCount > 0 && zeroExpenseRowCount < expenseBreakdownRows.length && (
+                  <button
+                    id="detail-toggle-zero-expense"
+                    type="button"
+                    onClick={() => setShowZeroExpenseRows((v) => !v)}
+                    className="text-[10px] opacity-70 hover:opacity-100 underline cursor-pointer"
+                  >
+                    {showZeroExpenseRows ? '0円項目を隠す' : `0円項目 (${zeroExpenseRowCount}件) を表示`}
+                  </button>
+                )}
               </div>
-              {expenseBreakdownRows.map((row) => (
-                <div key={row.label} className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="opacity-85 truncate">{row.label}</span>
-                  <span className="font-mono shrink-0">{formatYen(row.amount)}</span>
-                </div>
-              ))}
+              {visibleExpenseRows.map((row) => {
+                const pct = expenseBreakdownTotal > 0 ? (Math.max(0, row.amount) / expenseBreakdownTotal) * 100 : 0;
+                return (
+                  <div key={row.label} className={`space-y-0.5 text-[11px] ${row.amount === 0 ? 'opacity-50' : ''}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="opacity-85 truncate">{row.label}</span>
+                      <span className="font-mono shrink-0">
+                        {formatYen(row.amount)}
+                        {expenseBreakdownTotal > 0 && row.amount > 0 && (
+                          <span className="text-[10px] opacity-65 ml-1">({pct.toFixed(1)}%)</span>
+                        )}
+                      </span>
+                    </div>
+                    {expenseBreakdownTotal > 0 && (
+                      <div className="h-[3px] w-full rounded-full bg-slate-500/15 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-[width] duration-300"
+                          style={{ width: `${Math.min(100, pct)}%`, backgroundColor: 'var(--expense-color)' }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -588,6 +728,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
                       <button
                         key={e.edge_id}
                         type="button"
+                        onMouseEnter={() => onHoverPeer?.(e.target_id)}
+                        onMouseLeave={() => onHoverPeer?.(null)}
                         onClick={() => onFocusNode(e.target_id)}
                         className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-rose-500/10 flex items-center justify-between gap-2 cursor-pointer"
                         style={{ backgroundColor: 'var(--bg-subtle)' }}
@@ -673,6 +815,8 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
                         <button
                           key={e.edge_id}
                           type="button"
+                          onMouseEnter={() => onHoverPeer?.(peerId)}
+                          onMouseLeave={() => onHoverPeer?.(null)}
                           onClick={() => onFocusNode(peerId)}
                           className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-500/15 flex items-center justify-between gap-2 cursor-pointer"
                           style={{ backgroundColor: 'var(--bg-subtle)' }}

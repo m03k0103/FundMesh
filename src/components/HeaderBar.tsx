@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle, Loader2, SlidersHorizontal, ChevronDown, ChevronUp } from 'lucide-react';
+import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle, Loader2, SlidersHorizontal, ChevronDown, ChevronUp, RotateCcw } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
 import { isSearchIndexReady, preloadSearchIndex, searchNodes } from '../lib/api';
 import { formatPrefectureDisplay, formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
@@ -11,6 +11,7 @@ interface HeaderBarProps {
   theme: ThemeMode;
   loadedStats: { nodes: number; edges: number; stage: string; isLoading: boolean };
   onChangeFilters: (patch: Partial<FilterState>) => void;
+  onResetFilters?: () => void;
   onToggleTheme: () => void;
   onSelectSearchResult: (node: GraphNodeRow) => void;
   onHeightChange?: (bottomPx: number) => void;
@@ -23,6 +24,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   theme,
   loadedStats,
   onChangeFilters,
+  onResetFilters,
   onToggleTheme,
   onSelectSearchResult,
   onHeightChange,
@@ -30,6 +32,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const [query, setQuery] = useState('');
   const [isComposing, setIsComposing] = useState(false);
   const [results, setResults] = useState<GraphNodeRow[]>([]);
+  const [activeIndex, setActiveIndex] = useState(-1);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [open, setOpen] = useState(false);
@@ -94,6 +97,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         const hits = await searchNodes(filters.fiscalYear, trimmed, 15, controller.signal);
         if (controller.signal.aborted) return;
         setResults(hits);
+        setActiveIndex(-1);
         setHasSearched(true);
         setIsSearching(false);
         setOpen(true);
@@ -199,9 +203,30 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !isComposing && query.trim()) {
+              if (isComposing) return;
+              if (e.key === 'ArrowDown') {
+                if (open && results.length > 0) {
+                  e.preventDefault();
+                  setActiveIndex((idx) => (idx + 1) % results.length);
+                }
+              } else if (e.key === 'ArrowUp') {
+                if (open && results.length > 0) {
+                  e.preventDefault();
+                  setActiveIndex((idx) => (idx <= 0 ? results.length - 1 : idx - 1));
+                }
+              } else if (e.key === 'Escape') {
+                setOpen(false);
+                setActiveIndex(-1);
+                e.currentTarget.blur();
+              } else if (e.key === 'Enter' && query.trim()) {
                 e.preventDefault();
-                void runSearchNow(query);
+                if (open && activeIndex >= 0 && activeIndex < results.length) {
+                  onSelectSearchResult(results[activeIndex]);
+                  setOpen(false);
+                  setActiveIndex(-1);
+                } else {
+                  void runSearchNow(query);
+                }
               }
             }}
             placeholder="政党・議員・政治団体・法人を検索..."
@@ -244,15 +269,19 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             {!isSearching && results.length === 0 && hasSearched && query.trim() && (
               <div className="px-3 py-2.5 text-xs opacity-70">一致する結果がありません</div>
             )}
-            {results.map((node) => (
+            {results.map((node, idx) => (
               <button
                 key={node.node_id}
                 type="button"
+                onMouseEnter={() => setActiveIndex(idx)}
                 onClick={() => {
                   onSelectSearchResult(node);
                   setOpen(false);
+                  setActiveIndex(-1);
                 }}
-                className="w-full text-left px-3 py-2 text-xs hover:bg-blue-500/10 flex items-center justify-between gap-2 border-b last:border-b-0 cursor-pointer"
+                className={`w-full text-left px-3 py-2 text-xs hover:bg-blue-500/10 flex items-center justify-between gap-2 border-b last:border-b-0 cursor-pointer ${
+                  idx === activeIndex ? 'bg-blue-500/15' : ''
+                }`}
                 style={{ borderColor: 'var(--border-color)' }}
               >
                 <div className="min-w-0">
@@ -435,6 +464,19 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             />
             <span>エッジ</span>
           </label>
+
+          {activeFilterCount > 0 && onResetFilters && (
+            <button
+              id="reset-filters"
+              type="button"
+              onClick={onResetFilters}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-blue-500/50 text-blue-400 hover:bg-blue-500/15 cursor-pointer"
+              title="フィルタ条件を初期状態に戻します"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>リセット ({activeFilterCount})</span>
+            </button>
+          )}
         </div>
       )}
 

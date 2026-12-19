@@ -52,3 +52,24 @@ body,
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-color);
 }
+
+.detail-popup-sheet {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  top: auto;
+  max-height: 58vh;
+  z-index: 40;
+}
+
+@media (min-width: 640px) {
+  .detail-popup-sheet {
+    left: auto;
+    right: 16px;
+    bottom: auto;
+    top: var(--detail-top, 136px);
+    max-height: var(--detail-max-h, calc(100vh - 152px));
+    width: 400px;
+  }
+}

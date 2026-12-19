@@ -15,13 +15,17 @@ interface GraphStageProps {
   worldBounds?: WorldBounds | null;
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
+  highlightedPeerId?: string | null;
   focusNodeId: string | null;
   focusTrigger: number;
+  jumpTarget?: { nodeId: string; ratio: number; trigger: number } | null;
   onSelectNode: (nodeId: string | null) => void;
   onSelectEdge: (edgeId: string | null) => void;
   onViewportChange?: (vp: ViewportState) => void;
   isDetailOpen?: boolean;
 }
+
+const TOP_NEIGHBOR_LABELS = 8;
 
 export const GraphStage: React.FC<GraphStageProps> = ({
   graph,
@@ -31,8 +35,10 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   worldBounds,
   selectedNodeId,
   selectedEdgeId,
+  highlightedPeerId = null,
   focusNodeId,
   focusTrigger,
+  jumpTarget = null,
   onSelectNode,
   onSelectEdge,
   onViewportChange,
@@ -41,9 +47,14 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const sigmaRef = useRef<Sigma | null>(null);
   const hoverNodeRef = useRef<string | null>(null);
-  const focusCacheRef = useRef<{ id: string | null; neighbors: Set<string> }>({
+  const focusCacheRef = useRef<{
+    id: string | null;
+    neighbors: Set<string>;
+    topLabelNeighbors: Set<string>;
+  }>({
     id: null,
     neighbors: new Set(),
+    topLabelNeighbors: new Set(),
   });
   const prevGraphRevisionRef = useRef<number>(-1);
   const onViewportRef = useRef(onViewportChange);
@@ -54,18 +65,37 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     filters,
     selectedNodeId,
     selectedEdgeId,
+    highlightedPeerId,
   });
-  stateRef.current = { theme, filters, selectedNodeId, selectedEdgeId };
+  stateRef.current = { theme, filters, selectedNodeId, selectedEdgeId, highlightedPeerId };
 
   const syncFocusCache = (focusId: string | null) => {
     if (focusCacheRef.current.id === focusId) return;
     if (focusId && graph.hasNode(focusId)) {
+      const neighbors = new Set(graph.neighbors(focusId));
+      const neighborScore = new Map<string, number>();
+      graph.forEachEdge(focusId, (_edge, attr, src, tgt) => {
+        const peer = src === focusId ? tgt : src;
+        const raw = attr?.raw as GraphEdgeRow | undefined;
+        const amt = raw && raw.edge_type !== 'affiliation' ? Number(raw.amount || 0) : 0;
+        const prev = neighborScore.get(peer) ?? 0;
+        if (amt > prev) neighborScore.set(peer, amt);
+      });
+      const ranked = Array.from(neighbors).sort((a, b) => {
+        const sa = neighborScore.get(a) ?? 0;
+        const sb = neighborScore.get(b) ?? 0;
+        if (sb !== sa) return sb - sa;
+        const va = Number((graph.getNodeAttribute(a, 'raw') as GraphNodeRow | undefined)?.total_volume || 0);
+        const vb = Number((graph.getNodeAttribute(b, 'raw') as GraphNodeRow | undefined)?.total_volume || 0);
+        return vb - va;
+      });
       focusCacheRef.current = {
         id: focusId,
-        neighbors: new Set(graph.neighbors(focusId)),
+        neighbors,
+        topLabelNeighbors: new Set(ranked.slice(0, TOP_NEIGHBOR_LABELS)),
       };
     } else {
-      focusCacheRef.current = { id: null, neighbors: new Set() };
+      focusCacheRef.current = { id: null, neighbors: new Set(), topLabelNeighbors: new Set() };
     }
   };
 
@@ -135,7 +165,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       minCameraRatio: 0.002,
       maxCameraRatio: 6,
       nodeReducer: (node, data) => {
-        const { filters: f, selectedNodeId: selId, theme: t } = stateRef.current;
+        const { filters: f, selectedNodeId: selId, theme: t, highlightedPeerId: peerId } = stateRef.current;
         const raw = data.raw as GraphNodeRow | undefined;
         const res = { ...data };
 
@@ -156,14 +186,23 @@ export const GraphStage: React.FC<GraphStageProps> = ({
 
         const focusId = selId || hoverNodeRef.current;
         const isHovered = node === hoverNodeRef.current;
+        const isHighlightedPeer = Boolean(peerId && node === peerId);
         if (focusId && focusCacheRef.current.id === focusId) {
           if (node === focusId) {
             res.highlighted = true;
             res.forceLabel = true;
             res.zIndex = 3;
+          } else if (isHighlightedPeer) {
+            res.highlighted = true;
+            res.forceLabel = true;
+            res.label = data.label;
+            res.zIndex = 4;
           } else {
             if (focusCacheRef.current.neighbors.has(node)) {
               res.zIndex = 2;
+              if (selId && !focusCacheRef.current.topLabelNeighbors.has(node)) {
+                res.label = '';
+              }
             } else {
               res.color = t === 'dark' ? 'rgba(51, 65, 85, 0.22)' : 'rgba(203, 213, 225, 0.32)';
               res.label = '';
@@ -179,7 +218,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         return res;
       },
       edgeReducer: (edge, data) => {
-        const { filters: f, selectedNodeId: selId, selectedEdgeId: selEdge, theme: t } = stateRef.current;
+        const { filters: f, selectedNodeId: selId, selectedEdgeId: selEdge, theme: t, highlightedPeerId: peerId } = stateRef.current;
         const raw = data.raw as GraphEdgeRow | undefined;
         const res = { ...data };
 
@@ -237,6 +276,10 @@ export const GraphStage: React.FC<GraphStageProps> = ({
             res.zIndex = 2;
             if (selId && isFlowEdge && raw && raw.edge_type !== 'affiliation') {
               res.type = 'arrow';
+            }
+            if (peerId && selId && ((src === selId && tgt === peerId) || (src === peerId && tgt === selId))) {
+              res.color = t === 'dark' ? '#facc15' : '#d97706';
+              res.zIndex = 4;
             }
           } else {
             res.hidden = true;
@@ -390,7 +433,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
     prevGraphRevisionRef.current = graphRevision;
 
     if (isGraphUpdated) {
-      focusCacheRef.current = { id: null, neighbors: new Set() };
+      focusCacheRef.current = { id: null, neighbors: new Set(), topLabelNeighbors: new Set() };
       if (hoverNodeRef.current && !graph.hasNode(hoverNodeRef.current)) {
         hoverNodeRef.current = null;
       }
@@ -413,7 +456,20 @@ export const GraphStage: React.FC<GraphStageProps> = ({
         renderer.refresh();
       }
     }
-  }, [theme, filters, selectedNodeId, selectedEdgeId, graphRevision]);
+  }, [theme, filters, selectedNodeId, selectedEdgeId, highlightedPeerId, graphRevision]);
+
+  // Smooth camera jump to party hub without changing selection or filters
+  useEffect(() => {
+    const renderer = sigmaRef.current;
+    if (!renderer || !jumpTarget || !graph.hasNode(jumpTarget.nodeId)) return;
+    const pos = renderer.getNodeDisplayData(jumpTarget.nodeId);
+    if (pos) {
+      renderer.getCamera().animate(
+        { x: pos.x, y: pos.y, ratio: jumpTarget.ratio },
+        { duration: 450 }
+      );
+    }
+  }, [jumpTarget, graph]);
 
   // Smooth camera focus when user selects a search hit or clicks "フォーカス"
   useEffect(() => {

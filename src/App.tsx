@@ -37,7 +37,32 @@ const INITIAL_FILTERS: FilterState = {
   expenseCategoryFilter: 'all',
 };
 
+function readInitialUrlState(): { filters: FilterState; initialNodeId: string | null } {
+  if (typeof window === 'undefined') {
+    return { filters: INITIAL_FILTERS, initialNodeId: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const year = (params.get('year') || '').trim();
+  const party = (params.get('party') || '').trim();
+  const flow = (params.get('flow') || '').trim();
+  const minRaw = Number(params.get('min') || 0);
+  const node = (params.get('node') || '').trim() || null;
+  return {
+    filters: {
+      ...INITIAL_FILTERS,
+      fiscalYear: year || INITIAL_FILTERS.fiscalYear,
+      party: party || INITIAL_FILTERS.party,
+      flowFilter: flow === 'income' || flow === 'expense' ? flow : 'all',
+      minAmount: Number.isFinite(minRaw) && minRaw > 0 ? minRaw : 0,
+    },
+    initialNodeId: node,
+  };
+}
+
 export const App: React.FC = () => {
+  const initialUrlRef = useRef(readInitialUrlState());
+  const pendingUrlNodeRef = useRef<string | null>(initialUrlRef.current.initialNodeId);
+
   const [theme, setTheme] = useState<ThemeMode>(() => {
     if (typeof window !== 'undefined') {
       const saved = window.localStorage.getItem('fundmesh_theme');
@@ -48,7 +73,7 @@ export const App: React.FC = () => {
 
   const [years, setYears] = useState<MetaYear[]>([]);
   const [parties, setParties] = useState<Array<{ party_name: string; color: string; node_count: number }>>([]);
-  const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
+  const [filters, setFilters] = useState<FilterState>(() => initialUrlRef.current.filters);
 
   const graphRef = useRef<MultiDirectedGraph>(new MultiDirectedGraph());
   const sourceManagerRef = useRef<GraphSourceManager>(new GraphSourceManager(graphRef.current));
@@ -63,8 +88,12 @@ export const App: React.FC = () => {
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [highlightedPeerId, setHighlightedPeerId] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
+  const [jumpTarget, setJumpTarget] = useState<{ nodeId: string; ratio: number; trigger: number } | null>(null);
+  const [navHistory, setNavHistory] = useState<string[]>([]);
+  const [navIndex, setNavIndex] = useState(-1);
   const [headerBottom, setHeaderBottom] = useState(124);
   const [legendOpen, setLegendOpen] = useState(true);
 
@@ -92,6 +121,69 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute('data-theme', theme);
     window.localStorage.setItem('fundmesh_theme', theme);
   }, [theme]);
+
+  // Clear peer hover highlight when selection changes
+  useEffect(() => {
+    setHighlightedPeerId(null);
+  }, [selectedNodeId]);
+
+  // Sync URL query parameters (year, party, flow, min, node) without cluttering history
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (pendingUrlNodeRef.current) return;
+    const params = new URLSearchParams();
+    if (filters.fiscalYear && filters.fiscalYear !== INITIAL_FILTERS.fiscalYear) {
+      params.set('year', filters.fiscalYear);
+    }
+    if (filters.party && filters.party !== 'all') {
+      params.set('party', filters.party);
+    }
+    if (filters.flowFilter && filters.flowFilter !== 'all') {
+      params.set('flow', filters.flowFilter);
+    }
+    if (filters.minAmount > 0) {
+      params.set('min', String(filters.minAmount));
+    }
+    if (selectedNodeId) {
+      params.set('node', selectedNodeId);
+    }
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextUrl !== currentUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }, [filters.fiscalYear, filters.party, filters.flowFilter, filters.minAmount, selectedNodeId]);
+
+  // Global keyboard shortcuts: '/' or Ctrl/Cmd+K -> focus search, Esc -> close DetailPopup
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase() || '';
+      const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target?.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        const searchEl = document.getElementById('fundmesh-search') as HTMLInputElement | null;
+        searchEl?.focus();
+        searchEl?.select();
+        return;
+      }
+      if (e.key === '/' && !isEditable && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const searchEl = document.getElementById('fundmesh-search') as HTMLInputElement | null;
+        searchEl?.focus();
+        return;
+      }
+      if (e.key === 'Escape' && !isEditable) {
+        setSelectedNodeId(null);
+        setSelectedEdgeId(null);
+        setHighlightedPeerId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Load /data/meta.json (or /api/meta) once
   useEffect(() => {
@@ -134,6 +226,16 @@ export const App: React.FC = () => {
         mgr.mountSource('overview', overview.nodes, overview.edges, theme);
         setWorldBounds(tileIndex.bounds);
         syncStats('全体俯瞰 (Tier 1)', false);
+        if (pendingUrlNodeRef.current) {
+          const urlNode = pendingUrlNodeRef.current;
+          pendingUrlNodeRef.current = null;
+          setSelectedEdgeId(null);
+          setSelectedNodeId(urlNode);
+          setNavHistory([urlNode]);
+          setNavIndex(0);
+          setFocusNodeId(urlNode);
+          setFocusTrigger((t) => t + 1);
+        }
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
@@ -296,6 +398,9 @@ export const App: React.FC = () => {
         });
         setNeighborBreakdown(res.breakdown ?? null);
         syncStats();
+        if (focusNodeId === selectedNodeId && !existingRaw) {
+          setFocusTrigger((t) => t + 1);
+        }
       })
       .catch(() => {
         if (!controller.signal.aborted && loadedIncident.length > 0) {
@@ -311,24 +416,84 @@ export const App: React.FC = () => {
     };
   }, [selectedNodeId, filters.fiscalYear, theme, syncStats]);
 
+  const selectNodeWithHistory = useCallback((nodeId: string | null, opts?: { focus?: boolean }) => {
+    setSelectedEdgeId(null);
+    setSelectedNodeId(nodeId);
+    if (!nodeId) return;
+    setNavHistory((prev) => {
+      if (navIndex >= 0 && prev[navIndex] === nodeId) return prev;
+      const next = [...prev.slice(0, navIndex + 1), nodeId];
+      const trimmed = next.length > 50 ? next.slice(next.length - 50) : next;
+      setNavIndex(trimmed.length - 1);
+      return trimmed;
+    });
+    if (opts?.focus) {
+      setFocusNodeId(nodeId);
+      setFocusTrigger((t) => t + 1);
+    }
+  }, [navIndex]);
+
+  const handleNavBack = useCallback(() => {
+    if (navIndex <= 0) return;
+    const nextIdx = navIndex - 1;
+    const targetId = navHistory[nextIdx];
+    if (!targetId) return;
+    setNavIndex(nextIdx);
+    setSelectedEdgeId(null);
+    setSelectedNodeId(targetId);
+    setFocusNodeId(targetId);
+    setFocusTrigger((t) => t + 1);
+  }, [navHistory, navIndex]);
+
+  const handleNavForward = useCallback(() => {
+    if (navIndex < 0 || navIndex >= navHistory.length - 1) return;
+    const nextIdx = navIndex + 1;
+    const targetId = navHistory[nextIdx];
+    if (!targetId) return;
+    setNavIndex(nextIdx);
+    setSelectedEdgeId(null);
+    setSelectedNodeId(targetId);
+    setFocusNodeId(targetId);
+    setFocusTrigger((t) => t + 1);
+  }, [navHistory, navIndex]);
+
   const handleSelectSearchResult = useCallback(
     (node: GraphNodeRow) => {
       sourceManagerRef.current.mountSource('selected', [node], [], theme, true);
       syncStats();
-      setSelectedEdgeId(null);
-      setSelectedNodeId(node.node_id);
-      setFocusNodeId(node.node_id);
-      setFocusTrigger((t) => t + 1);
+      selectNodeWithHistory(node.node_id, { focus: true });
     },
-    [theme, syncStats]
+    [theme, syncStats, selectNodeWithHistory]
   );
 
-  const handleFocusNode = useCallback((nodeId: string) => {
-    setSelectedEdgeId(null);
-    setSelectedNodeId(nodeId);
-    setFocusNodeId(nodeId);
-    setFocusTrigger((t) => t + 1);
+  const handleFocusNode = useCallback(
+    (nodeId: string) => {
+      selectNodeWithHistory(nodeId, { focus: true });
+    },
+    [selectNodeWithHistory]
+  );
+
+  const handleResetFilters = useCallback(() => {
+    setFilters((f) => ({ ...INITIAL_FILTERS, fiscalYear: f.fiscalYear }));
   }, []);
+
+  const partyHubs = useMemo(() => {
+    const hubs: Array<{ nodeId: string; partyName: string; color: string; y: number }> = [];
+    const g = graphRef.current;
+    g.forEachNode((nid, attr) => {
+      const raw = attr?.raw as GraphNodeRow | undefined;
+      if (raw && raw.node_type === 'party' && raw.party_name) {
+        hubs.push({
+          nodeId: nid,
+          partyName: raw.party_name,
+          color: raw.color || '#64748B',
+          y: Number(raw.y || 0),
+        });
+      }
+    });
+    hubs.sort((a, b) => b.y - a.y);
+    return hubs;
+  }, [graphRevision]);
 
   const selectedNode: GraphNodeRow | null = useMemo(() => {
     if (!selectedNodeId || !graphRef.current.hasNode(selectedNodeId)) return null;
@@ -360,13 +525,47 @@ export const App: React.FC = () => {
           if (patch.fiscalYear && patch.fiscalYear !== filters.fiscalYear) {
             setSelectedNodeId(null);
             setSelectedEdgeId(null);
+            setNavHistory([]);
+            setNavIndex(-1);
           }
           setFilters((f) => ({ ...f, ...patch }));
         }}
+        onResetFilters={handleResetFilters}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onSelectSearchResult={handleSelectSearchResult}
         onHeightChange={setHeaderBottom}
       />
+
+      {partyHubs.length > 0 && (
+        <nav
+          id="party-jump-rail"
+          aria-label="政党クイックジャンプ"
+          className="fixed left-3 z-20 hidden sm:flex flex-col gap-1 glass-panel rounded-xl p-1.5 shadow-lg overflow-y-auto"
+          style={{
+            top: `${headerBottom + 10}px`,
+            maxHeight: `calc(100vh - ${headerBottom + 200}px)`,
+          }}
+        >
+          {partyHubs.map((h) => (
+            <button
+              key={h.nodeId}
+              type="button"
+              onClick={() =>
+                setJumpTarget((prev) => ({
+                  nodeId: h.nodeId,
+                  ratio: 0.24,
+                  trigger: (prev?.trigger ?? 0) + 1,
+                }))
+              }
+              title={`${h.partyName} 付近へ移動`}
+              className="flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium hover:bg-slate-500/20 cursor-pointer whitespace-nowrap"
+            >
+              <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: h.color }} />
+              <span>{h.partyName}</span>
+            </button>
+          ))}
+        </nav>
+      )}
 
       {loadError && (
         <div
@@ -385,9 +584,11 @@ export const App: React.FC = () => {
         worldBounds={worldBounds}
         selectedNodeId={selectedNodeId}
         selectedEdgeId={selectedEdgeId}
+        highlightedPeerId={highlightedPeerId}
         focusNodeId={focusNodeId}
         focusTrigger={focusTrigger}
-        onSelectNode={setSelectedNodeId}
+        jumpTarget={jumpTarget}
+        onSelectNode={(nid) => selectNodeWithHistory(nid)}
         onSelectEdge={setSelectedEdgeId}
         onViewportChange={setViewport}
         isDetailOpen={isDetailOpen}
@@ -403,9 +604,15 @@ export const App: React.FC = () => {
         breakdown={neighborBreakdown}
         isLoadingNeighbors={isLoadingNeighbors}
         topOffset={headerBottom + 10}
+        canGoBack={navIndex > 0}
+        canGoForward={navIndex >= 0 && navIndex < navHistory.length - 1}
+        onGoBack={handleNavBack}
+        onGoForward={handleNavForward}
+        onHoverPeer={setHighlightedPeerId}
         onClose={() => {
           setSelectedNodeId(null);
           setSelectedEdgeId(null);
+          setHighlightedPeerId(null);
         }}
         onFocusNode={handleFocusNode}
       />
@@ -413,13 +620,15 @@ export const App: React.FC = () => {
       {/* Bottom-left Collapsible Legend & Policy Notice */}
       <div
         className={`fixed bottom-5 left-5 z-20 glass-panel rounded-xl text-[11px] shadow-lg pointer-events-auto select-none transition-[max-width] duration-200 ${
-          isDetailOpen ? 'max-w-[calc(100vw-110px)] sm:max-w-[calc(100vw-496px)]' : 'max-w-[calc(100vw-96px)]'
+          isDetailOpen
+            ? 'hidden sm:block sm:max-w-[calc(100vw-496px)]'
+            : 'max-w-[calc(100vw-96px)]'
         }`}
       >
         {legendOpen ? (
           <div className="px-3.5 py-2.5 flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
                   <span>収入（IN →）</span>
@@ -427,6 +636,18 @@ export const App: React.FC = () => {
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--expense-color)' }} />
                   <span>支出（OUT →）</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 rounded-full inline-block bg-rose-500 ring-1 ring-white/40" />
+                  <span>政党（各党色・大円）</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block bg-sky-500" />
+                  <span>議員・政党系団体（各党色）</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: '#64748B' }} />
+                  <span>その他の政治団体</span>
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-500" />
