@@ -172,6 +172,87 @@ def _is_stale_build(pid_file: Path, dist_index: Path) -> bool:
         return False
 
 
+def _needs_rebuild(root_dir: Path, dist_dir: Path) -> bool:
+    """dist/index.html の欠損、src/設定/gitプル更新、または public/data 更新による再ビルド要否を判定"""
+    dist_index = dist_dir / "index.html"
+    if not dist_index.exists():
+        return True
+    try:
+        dist_mtime = dist_index.stat().st_mtime
+    except OSError:
+        return True
+
+    # 1. Check frontend source, config, and git pull markers newer than dist/index.html
+    watch_files = [
+        root_dir / "index.html",
+        root_dir / "package.json",
+        root_dir / "tsconfig.json",
+        root_dir / "tsconfig.app.json",
+        root_dir / "vite.config.ts",
+        root_dir / ".git" / "HEAD",
+        root_dir / ".git" / "FETCH_HEAD",
+        root_dir / ".git" / "refs" / "heads" / "main",
+    ]
+    for wf in watch_files:
+        if wf.exists():
+            try:
+                if wf.stat().st_mtime > dist_mtime:
+                    return True
+            except OSError:
+                return True
+
+    src_dir = root_dir / "src"
+    if src_dir.exists():
+        for p in src_dir.rglob("*"):
+            if p.is_file():
+                try:
+                    if p.stat().st_mtime > dist_mtime:
+                        return True
+                except OSError:
+                    return True
+
+    # 2. Check public/data updates
+    for rel in ("data/overview_R7.json", "data/meta.json"):
+        pub = root_dir / "public" / rel
+        dst = dist_dir / rel
+        if pub.exists():
+            if not dst.exists():
+                return True
+            try:
+                if pub.stat().st_mtime > dst.stat().st_mtime:
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _run_safe_build(root_dir: Path, dist_dir: Path) -> None:
+    """ローカル dist/data を保護しつつ npm run build を実行する"""
+    dist_data = dist_dir / "data"
+    bak_data = root_dir / ".tmp_dist_data_bak"
+    preserve_local_data = False
+    if dist_data.exists():
+        pub_ov = root_dir / "public" / "data" / "overview_R7.json"
+        dst_ov = dist_data / "overview_R7.json"
+        # Preserve dist/data unless public/data has a newer snapshot
+        if not pub_ov.exists() or (dst_ov.exists() and dst_ov.stat().st_mtime >= pub_ov.stat().st_mtime):
+            preserve_local_data = True
+
+    if preserve_local_data:
+        if bak_data.exists():
+            shutil.rmtree(bak_data, ignore_errors=True)
+        shutil.move(str(dist_data), str(bak_data))
+
+    npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
+    try:
+        subprocess.run([npm_cmd, "run", "build"], cwd=str(root_dir), check=True)
+    finally:
+        if preserve_local_data and bak_data.exists():
+            if dist_data.exists():
+                shutil.rmtree(dist_data, ignore_errors=True)
+            shutil.move(str(bak_data), str(dist_data))
+
+
 def is_port_in_use(port: int) -> bool:
     """Windows 特有の多重バインド防止 (SO_EXCLUSIVEADDRUSE) を含めてポート空き状況を判定"""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -244,8 +325,9 @@ def main() -> None:
     saved_port = read_int_file(PORT_FILE)
     dist_index = DIST_DIR / "index.html"
     check_port = saved_port or PRIMARY_PORT
+    rebuild_needed = _needs_rebuild(ROOT_DIR, DIST_DIR)
     should_recycle = False
-    if args.restart:
+    if args.restart or rebuild_needed:
         should_recycle = True
     elif saved_pid is not None:
         if _is_stale_build(PID_FILE, dist_index) or not is_http_alive(check_port):
@@ -264,7 +346,7 @@ def main() -> None:
 
     # 1b. すでに稼働中かチェック (8012 または .server_port の保存ポート)
     active_port = None
-    if not args.restart:
+    if not args.restart and not rebuild_needed:
         if is_http_alive(PRIMARY_PORT):
             active_port = PRIMARY_PORT
         elif saved_port and is_http_alive(saved_port):
@@ -281,11 +363,10 @@ def main() -> None:
         print("=" * 64)
         return
 
-    # 2. dist/index.html が無ければビルド
-    if not (DIST_DIR / "index.html").exists():
-        print("[*] dist/index.html が見つからないため npm run build を実行します...")
-        npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
-        subprocess.run([npm_cmd, "run", "build"], cwd=str(ROOT_DIR), check=True)
+    # 2. dist/index.html またはソース/データ更新があればビルド
+    if rebuild_needed or not (DIST_DIR / "index.html").exists():
+        print("[*] ソース/データ更新または dist/ 未作成を検知したため npm run build を実行します...")
+        _run_safe_build(ROOT_DIR, DIST_DIR)
 
     # 3. 空きポートを探索
     target_port = args.port

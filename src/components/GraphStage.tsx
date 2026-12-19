@@ -80,6 +80,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       zIndex: false,
       itemSizesReference: 'positions',
       zoomToSizeRatioFunction: (ratio: number) => Math.max(ratio, 0.04),
+      minEdgeThickness: 2.67,
       labelRenderedSizeThreshold: 4,
       labelDensity: 0.14,
       labelGridCellSize: 90,
@@ -209,19 +210,19 @@ export const GraphStage: React.FC<GraphStageProps> = ({
               return res;
             }
           }
-          if (f.minAmount > 0 && raw.edge_type !== 'affiliation' && raw.amount < f.minAmount) {
+          if (f.minAmount > 0 && raw.amount < f.minAmount) {
             res.hidden = true;
             return res;
           }
           res.color = getEdgeColor(raw.edge_type, t);
         }
 
-        const baseWidth = Math.min(((res.size as number) || 0.5) * 10, 12);
-        res.size = baseWidth;
+        // Lock income/expense (and affiliation) edge screen thickness to constant 2pt (~2.67px) at all zoom levels
+        const isFlowEdge = !raw || raw.edge_type === 'income' || raw.edge_type === 'expense';
+        res.size = 0.001;
 
         const focusId = selId || hoverNodeRef.current;
         if (selEdge && edge === selEdge) {
-          res.size = Math.min(Math.max(baseWidth * 1.8, 12), 20);
           if (raw && raw.edge_type !== 'affiliation') {
             res.type = 'arrow';
           }
@@ -231,9 +232,8 @@ export const GraphStage: React.FC<GraphStageProps> = ({
           const src = raw ? raw.source_id : graph.source(edge);
           const tgt = raw ? raw.target_id : graph.target(edge);
           if (src === focusId || tgt === focusId) {
-            res.size = Math.min(Math.max(baseWidth * 1.4, 8), 18);
             res.zIndex = 2;
-            if (selId && raw && raw.edge_type !== 'affiliation') {
+            if (selId && isFlowEdge && raw && raw.edge_type !== 'affiliation') {
               res.type = 'arrow';
             }
           } else {

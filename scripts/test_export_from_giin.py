@@ -700,6 +700,65 @@ class ExportFromGiinTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_tier3_left_right_scale_distance_by_abs_amount_and_disperse(self):
+        conn = _create_mock_giin_db()
+        try:
+            u_left_hi = 'P000000000801'
+            u_left_lo = 'P000000000802'
+            u_right_hi = 'U000000000803'
+            u_right_lo = 'U000000000804'
+            # Add 25 small Tier 3 individual donors to verify non-bunching dispersion
+            t3_small_uids = [f'P0000000009{i:02d}' for i in range(25)]
+            ent_rows = [
+                (u_left_hi, 'individual', '大口個人A', '東京都', '会社役員'),
+                (u_left_lo, 'individual', '少額個人B', '東京都', '会社員'),
+                (u_right_hi, 'unidentified_corp', '大口支払先株式会社', '東京都', ''),
+                (u_right_lo, 'unidentified_corp', '少額支払先株式会社', '東京都', ''),
+            ] + [(uid, 'individual', f'分散個人{i}', '東京都', '会社員') for i, uid in enumerate(t3_small_uids)]
+            conn.executemany('INSERT INTO entities VALUES (?, ?, ?, ?, ?)', ent_rows)
+
+            inc_rows = [
+                ('101-07-801', 101, u_left_hi, '個人', '大口個人A', '東京都', '会社役員', '役員', 400_000, 0, 'r101.pdf', 'org101.pdf'),
+                ('101-07-802', 101, u_left_lo, '個人', '少額個人B', '東京都', '会社員', '会社員', 50_000, 0, 'r101.pdf', 'org101.pdf'),
+            ] + [
+                (f'101-07-9{i:02d}', 101, uid, '個人', f'分散個人{i}', '東京都', '会社員', '会社員', 60_000, 0, 'r101.pdf', 'org101.pdf')
+                for i, uid in enumerate(t3_small_uids)
+            ]
+            conn.executemany('INSERT INTO income_lines VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', inc_rows)
+
+            conn.executemany(
+                '''INSERT INTO expense_lines(
+                    line_uid, report_uid, expense_group, category, payee_name, payee_prefecture,
+                    recipient_type, recipient_org_unique_entity_id, payee_unique_entity_id,
+                    is_other_aggregate, amount, source_pdf_name, org_source_pdf_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                [
+                    ('101-15-803', 101, '政治活動費', '組織活動費', '大口支払先株式会社', '東京都', '法人その他の団体', '', u_right_hi, 0, 95_000, 'r101.pdf', 'org101.pdf'),
+                    ('101-15-804', 101, '政治活動費', '組織活動費', '少額支払先株式会社', '東京都', '法人その他の団体', '', u_right_lo, 0, 15_000, 'r101.pdf', 'org101.pdf'),
+                ],
+            )
+            conn.commit()
+            _m, nodes, _e = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            nmap = {n['node_id']: n for n in nodes}
+
+            # All 4 comparison nodes are Tier 3 (<1M) and scale distance from Center by absolute amount
+            self.assertEqual(nmap[u_left_hi]['lod_tier'], 3)
+            self.assertEqual(nmap[u_left_lo]['lod_tier'], 3)
+            self.assertEqual(nmap[u_right_hi]['lod_tier'], 3)
+            self.assertEqual(nmap[u_right_lo]['lod_tier'], 3)
+
+            # Higher absolute amount stays closer to Center (0) on both Left and Right
+            self.assertGreater(nmap[u_left_hi]['x'], nmap[u_left_lo]['x'])
+            self.assertLess(nmap[u_left_hi]['x'], 0.0)
+            self.assertLess(nmap[u_right_hi]['x'], nmap[u_right_lo]['x'])
+            self.assertGreater(nmap[u_right_hi]['x'], 0.0)
+
+            # 25 identical-amount Tier 3 individuals disperse across distinct coordinates instead of piling up
+            coords = {(round(nmap[uid]['x'], 1), round(nmap[uid]['y'], 1)) for uid in t3_small_uids}
+            self.assertGreaterEqual(len(coords), 20)
+        finally:
+            conn.close()
+
 
 def _create_entity_unified_db() -> sqlite3.Connection:
     conn = sqlite3.connect(':memory:')
@@ -866,6 +925,85 @@ class EntityIdUnificationTest(unittest.TestCase):
         self.assertEqual(nmap[UID_ORG_3]['total_out'], 150_000)
         self.assertNotIn(fm_keys.make_node_id(UID_ORG_3, 'other_in'), nmap)
         self.assertNotIn(fm_keys.make_node_id(UID_ORG_3, 'other_out'), nmap)
+
+    def test_unified_party_and_hq_node_merges_reports_and_uses_own_volume(self):
+        uid_hq_old = 'D000000000099'
+        uid_hq_old2 = 'D000000000098'
+        uid_donor = 'U000000000777'
+        self.conn.execute(
+            "INSERT INTO entities VALUES (?, 'unidentified_corp', '本部献金株式会社', '東京都', '')",
+            (uid_donor,),
+        )
+        # Merge two HQ reports (like れいわ新選組 + いのちの党) onto UID_PARTY_JIMIN via redirect
+        self.conn.executemany(
+            "INSERT INTO unique_entity_redirects VALUES (?, ?, 'party_headquarters_merge', '2026-12-19T00:00:00Z')",
+            [(uid_hq_old, UID_PARTY_JIMIN), (uid_hq_old2, UID_PARTY_JIMIN)],
+        )
+        self.conn.execute(
+            "INSERT INTO organizations VALUES (?, '自由民主党', '政党', '00', 'hq1.pdf', 'hq1.pdf')",
+            (UID_PARTY_JIMIN,),
+        )
+        self.conn.execute(
+            "INSERT INTO org_party_links VALUES (?, ?, 1)",
+            (UID_PARTY_JIMIN, UID_PARTY_JIMIN),
+        )
+        self.conn.executemany(
+            '''INSERT INTO reports(
+                report_uid, org_unique_entity_id, fiscal_year, fiscal_year_label,
+                income_current_year, total_expense, pdf_url, source_pdf_name, org_source_pdf_name,
+                dues_amount, donation_individual, donation_corp, donation_political_org,
+                donation_anonymous, business_income_total, loan_income_total,
+                grant_income_total, other_income_total, ordinary_expense_total, political_expense_total
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            [
+                (201, UID_PARTY_JIMIN, 'R7', '令和7年', 10_000_000, 6_000_000, 'https://example.com/hq1.pdf', 'hq1.pdf', 'hq1.pdf',
+                 1_000_000, 0, 9_000_000, 0, 0, 0, 0, 0, 0, 2_000_000, 4_000_000),
+                (202, UID_PARTY_JIMIN, 'R7', '令和7年', 500_000, 300_000, 'https://example.com/hq2.pdf', 'hq2.pdf', 'hq2.pdf',
+                 0, 0, 500_000, 0, 0, 0, 0, 0, 0, 100_000, 200_000),
+            ],
+        )
+        self.conn.execute(
+            "INSERT INTO income_lines VALUES ('201-07-1', 201, ?, '法人その他の団体', '本部献金株式会社', '東京都', '', '', 9000000, 0, 'hq1.pdf', 'hq1.pdf')",
+            (uid_donor,),
+        )
+        self.conn.commit()
+
+        _meta, nodes, edges = export_from_giin.build_graph_for_year(self.conn, 'R7', anonymize_individuals=True)
+        nmap = {n['node_id']: n for n in nodes}
+
+        # Single unified party node (no separate old HQ nodes)
+        self.assertIn(UID_PARTY_JIMIN, nmap)
+        self.assertNotIn(uid_hq_old, nmap)
+        self.assertNotIn(uid_hq_old2, nmap)
+        pnode = nmap[UID_PARTY_JIMIN]
+        self.assertEqual(pnode['node_type'], 'party')
+        self.assertEqual(pnode['label'], '自由民主党')
+        self.assertEqual(pnode['org_category'], '政党')
+        self.assertEqual(pnode['source_pdf_name'], 'hq1.pdf')
+        self.assertEqual(pnode['source_pdf_url'], 'https://example.com/hq1.pdf')
+        # Aggregates both HQ reports (NOT subordinate branches UID_ORG_1 / UID_ORG_3)
+        self.assertEqual(pnode['total_in'], 10_500_000)
+        self.assertEqual(pnode['total_out'], 6_300_000)
+        self.assertEqual(pnode['total_volume'], 16_800_000)
+        # Income breakdown sums both reports (dues=1M, corp=9.5M, ordinary=2.1M, political=4.2M)
+        self.assertEqual(pnode['_breakdown'][0], 1_000_000)
+        self.assertEqual(pnode['_breakdown'][2], 9_500_000)
+        self.assertEqual(pnode['_breakdown'][9], 2_100_000)
+        self.assertEqual(pnode['_breakdown'][10], 4_200_000)
+        # Income edge goes directly to unified party node & donor anchors near party hub Y
+        self.assertTrue(any(e['edge_type'] == 'income' and e['source_id'] == uid_donor and e['target_id'] == UID_PARTY_JIMIN for e in edges))
+        self.assertAlmostEqual(nmap[uid_donor]['y'], pnode['y'], delta=150.0)
+        # No self-loop affiliation edges on party node
+        self.assertFalse(any(e['source_id'] == UID_PARTY_JIMIN and e['target_id'] == UID_PARTY_JIMIN for e in edges))
+        # D1 bundle includes 11-element breakdown array for unified party node
+        _search_rows, bundle_rows = export_from_giin.build_compact_d1_records(nodes, edges, target='local')
+        p_bundle = next((b for b in bundle_rows if b['node_id'] == UID_PARTY_JIMIN), None)
+        self.assertIsNotNone(p_bundle)
+        p_payload = json.loads(p_bundle['bundle_json'])
+        self.assertEqual(len(p_payload), 6)
+        self.assertEqual(len(p_payload[5]), 11)
+        self.assertEqual(p_payload[5][0], 1_000_000)
+        self.assertEqual(p_payload[5][2], 9_500_000)
 
 
 class KeyContractTest(unittest.TestCase):

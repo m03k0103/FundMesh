@@ -151,7 +151,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   const { incoming: rawIncoming, outgoing: rawOutgoing, affiliations } = partitionDetailEdges(selectedNode, neighborEdges);
   const incoming = aggregateCounterpartyFlows(rawIncoming, 'incoming');
   const outgoing = aggregateCounterpartyFlows(rawOutgoing, 'outgoing');
-  const isOrgNode = selectedNode.node_type === 'organization';
+  const isOrgNode = selectedNode.node_type === 'organization' || selectedNode.node_type === 'party';
   const orgBalance =
     isOrgNode && !isLoadingNeighbors && breakdown
       ? checkOrganizationBalance(selectedNode, incoming, outgoing, 0, 0, breakdown)

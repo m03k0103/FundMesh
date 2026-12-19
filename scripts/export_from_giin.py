@@ -489,12 +489,12 @@ def apply_radial_layout(
         if e['edge_type'] == 'income':
             income_edge_count[e['source_id']] += 1
             tgt = nodes.get(e['target_id'])
-            if tgt is not None and tgt['node_type'] == 'organization':
+            if tgt is not None and tgt['node_type'] in ('organization', 'party'):
                 neighbor_orgs[e['source_id']].append((float(tgt['x']), float(tgt['y']), int(e['amount'])))
         elif e['edge_type'] == 'expense':
             expense_edge_count[e['target_id']] += 1
             src = nodes.get(e['source_id'])
-            if src is not None and src['node_type'] == 'organization':
+            if src is not None and src['node_type'] in ('organization', 'party'):
                 neighbor_orgs[e['target_id']].append((float(src['x']), float(src['y']), int(e['amount'])))
 
     # 4. Partition nodes strictly into Center (political parties/politicians/orgs), Left, and Right
@@ -681,36 +681,56 @@ def apply_radial_layout(
     def _pack_tier3(
         t3_nodes: List[Dict[str, Any]],
         x_constraint_fn: Optional[Callable[[float, float, float], float]] = None,
+        side_dir: float = 0.0,
     ) -> None:
+        bucket_counts: Dict[Tuple[int, int], int] = defaultdict(int)
+        t3_local_cell = 28.0
         for nd in t3_nodes:
             r = max(2.0, float(nd['size']))
             x0 = float(nd['x'])
             y0 = float(nd['y'])
+            base_ang = _stable_angle(nd['node_id'])
+
+            bkey = (int(floor(y0 / 260.0)), int(floor(x0 / 260.0)))
+            b_idx = bucket_counts[bkey]
+            bucket_counts[bkey] = b_idx + 1
+            if b_idx > 0:
+                spread_r = 24.0 * sqrt(b_idx)
+                spread_ang = base_ang + b_idx * golden
+                if side_dir < 0.0:
+                    x0 -= abs(cos(spread_ang)) * spread_r * 1.15
+                    y0 += sin(spread_ang) * spread_r * 0.85
+                elif side_dir > 0.0:
+                    x0 += abs(cos(spread_ang)) * spread_r * 1.15
+                    y0 += sin(spread_ang) * spread_r * 0.85
+                else:
+                    x0 += cos(spread_ang) * spread_r
+                    y0 += sin(spread_ang) * spread_r
+
             if x_constraint_fn is not None:
                 x0 = x_constraint_fn(x0, y0, r)
 
             best_x, best_y = x0, y0
             best_cnt = 10 ** 9
-            base_ang = _stable_angle(nd['node_id'])
 
-            for k in range(17):
+            for k in range(33):
                 if k == 0:
                     cx, cy = x0, y0
                 else:
-                    rad = 40.0 * sqrt(k)
+                    rad = 32.0 * sqrt(k)
                     ang = base_ang + k * golden
                     cx = x0 + cos(ang) * rad
                     cy = y0 + sin(ang) * rad
                     if x_constraint_fn is not None:
                         cx = x_constraint_fn(cx, cy, r)
-                cnt = t3_cell_count.get((int(floor(cx / t3_cell)), int(floor(cy / t3_cell))), 0)
+                cnt = t3_cell_count.get((int(floor(cx / t3_local_cell)), int(floor(cy / t3_local_cell))), 0)
                 if cnt < best_cnt:
                     best_cnt = cnt
                     best_x, best_y = cx, cy
                     if cnt == 0:
                         break
 
-            t3_cell_count[(int(floor(best_x / t3_cell)), int(floor(best_y / t3_cell)))] += 1
+            t3_cell_count[(int(floor(best_x / t3_local_cell)), int(floor(best_y / t3_local_cell)))] += 1
             nd['x'] = round(best_x, 2)
             nd['y'] = round(best_y, 2)
 
@@ -760,20 +780,30 @@ def apply_radial_layout(
             return limit + (limit - cx) * 0.5
         return cx
 
-    # Seed Left and Right initial coordinates right outside the curved Center contour (void-free, no outer walls)
+    # Seed Left and Right initial coordinates outside Center contour by absolute income/expense across ALL tiers
     for side, n, cy, ang in deferred_external_lr:
         r = max(2.0, float(n['size']))
         c_min_x, c_max_x = _center_contour_bounds(cy)
-        vol_ratio = min(1.0, math.log10(max(10_000, int(n['total_volume']))) / 9.0)
         nid = n['node_id']
 
         if side == 'left':
             if n['node_type'] == 'other_income':
                 x0 = c_min_x - r - 14.0 - abs(cos(ang)) * 40.0
-            elif income_edge_count.get(nid, 0) == 1:
-                x0 = c_min_x - r - 160.0 - (1.0 - vol_ratio) * 260.0 - abs(cos(ang)) * 90.0
             else:
-                x0 = c_min_x - r - 16.0 - (1.0 - vol_ratio) * 140.0 - abs(cos(ang)) * 50.0
+                out_amt = max(1_000, int(n.get('total_out') or n.get('total_volume') or 0))
+                amt_ratio = (min(9.0, max(3.0, math.log10(out_amt))) - 3.0) / 6.0
+                deg = max(1, income_edge_count.get(nid, 1))
+                deg_ratio = min(1.0, math.log10(deg) / 2.0)
+                single_shift = 420.0 if deg == 1 else 0.0
+                x0 = (
+                    c_min_x
+                    - r
+                    - 18.0
+                    - single_shift
+                    - (1.0 - amt_ratio) * 2400.0
+                    - (1.0 - deg_ratio) * 360.0
+                    - abs(cos(ang)) * 60.0
+                )
             n['x'] = round(x0, 2)
             n['y'] = round(cy, 2)
             left_nodes.append(n)
@@ -781,17 +811,16 @@ def apply_radial_layout(
             if n['node_type'] == 'other_expense':
                 x0 = c_max_x + r + 14.0 + abs(cos(ang)) * 40.0
             else:
-                # Higher income further left (closer to Center); ties broken by higher expense edge count
-                inc_log = math.log10(max(1_000, int(n['total_in'])))
-                inc_ratio = (min(9.0, max(3.0, inc_log)) - 3.0) / 6.0
+                in_amt = max(1_000, int(n.get('total_in') or n.get('total_volume') or 0))
+                amt_ratio = (min(9.0, max(3.0, math.log10(in_amt))) - 3.0) / 6.0
                 deg = max(1, expense_edge_count.get(nid, 1))
                 deg_ratio = min(1.0, math.log10(deg) / 2.0)
                 x0 = (
                     c_max_x
                     + r
-                    + 16.0
-                    + (1.0 - inc_ratio) * 520.0
-                    + (1.0 - deg_ratio) * 140.0
+                    + 18.0
+                    + (1.0 - amt_ratio) * 2400.0
+                    + (1.0 - deg_ratio) * 360.0
                     + abs(cos(ang)) * 60.0
                 )
             n['x'] = round(x0, 2)
@@ -802,10 +831,10 @@ def apply_radial_layout(
     left_t3 = _pack_tier12_and_collect_t3(left_nodes, x_constraint_fn=_left_bound)
     right_t3 = _pack_tier12_and_collect_t3(right_nodes, x_constraint_fn=_right_bound)
 
-    # Pass 3: Pack Tier 3 nodes (fast cell-density dispersion) without outer X walls
-    _pack_tier3(center_t3)
-    _pack_tier3(left_t3, x_constraint_fn=_left_bound)
-    _pack_tier3(right_t3, x_constraint_fn=_right_bound)
+    # Pass 3: Pack Tier 3 nodes (bucketed radial fan + cell-density dispersion) without outer X walls
+    _pack_tier3(center_t3, side_dir=0.0)
+    _pack_tier3(left_t3, x_constraint_fn=_left_bound, side_dir=-1.0)
+    _pack_tier3(right_t3, x_constraint_fn=_right_bound, side_dir=1.0)
 
 
 apply_five_band_layout = apply_radial_layout
@@ -1001,6 +1030,10 @@ def build_graph_for_year(
             if rep_vol > org_meta[org_uid]['best_rep_vol']:
                 org_meta[org_uid]['report_uid'] = rep_uid
                 org_meta[org_uid]['best_rep_vol'] = rep_vol
+                if r['src_pdf']:
+                    org_meta[org_uid]['src_pdf'] = r['src_pdf']
+                if r['src_pdf_url']:
+                    org_meta[org_uid]['src_pdf_url'] = r['src_pdf_url']
             if org_meta[org_uid]['org_category'] in ('', 'その他の政治団体') and cat and cat != 'その他の政治団体':
                 org_meta[org_uid]['org_category'] = cat
         org_meta[org_uid]['inc_curr'] += int(r['inc_curr'])
@@ -1109,6 +1142,10 @@ def build_graph_for_year(
             n['lod_tier'] = min(n['lod_tier'], kwargs.get('lod_tier', 3))
             if not n['report_uid'] and kwargs.get('report_uid'):
                 n['report_uid'] = int(kwargs['report_uid'])
+            if not n['source_pdf_name'] and kwargs.get('source_pdf_name'):
+                n['source_pdf_name'] = kwargs['source_pdf_name']
+            if not n['org_category'] and kwargs.get('org_category'):
+                n['org_category'] = kwargs['org_category']
             if not n['source_pdf_url']:
                 safe_url = _safe_http_url(kwargs.get('source_pdf_url', ''))
                 if safe_url:
@@ -1173,11 +1210,39 @@ def build_graph_for_year(
     sorted_org_uids = sorted(active_orgs.keys(), key=lambda uid: -active_orgs[uid]['volume'])
     top_tier1_orgs = set(sorted_org_uids[:120])
 
-    party_vol: Dict[str, int] = defaultdict(int)
+    party_name_by_uid: Dict[str, str] = {
+        uid: pname for pname, uid in party_uid_by_name.items() if _is_real_party(pname)
+    }
     pol_vol: Dict[str, Tuple[int, int]] = defaultdict(lambda: (0, 0))
 
     # 2. Add party, politician, and organization nodes + affiliation edges
     for org_uid, om in active_orgs.items():
+        hq_party_name = party_name_by_uid.get(org_uid, '')
+        if hq_party_name:
+            # Unified party + headquarters node: keep node_type='party', formal party label,
+            # and HQ's own income/expense volume (NOT sum of subordinate branches).
+            p_nid = fm_keys.make_node_id(org_uid)
+            ensure_node(
+                p_nid,
+                node_type='party',
+                label=get_party_formal(hq_party_name),
+                party_name=hq_party_name,
+                color=get_party_color(hq_party_name),
+                lod_tier=1,
+                org_category='政党',
+                prefecture=om['pref_name'],
+                source_pdf_name=om['src_pdf'],
+                source_pdf_url=om['src_pdf_url'],
+                report_uid=om['report_uid'],
+            )
+            nodes[p_nid]['total_in'] = om['inc_curr']
+            nodes[p_nid]['total_out'] = om['exp_tot']
+            own_vol = om['inc_curr'] + om['exp_tot']
+            nodes[p_nid]['total_volume'] = own_vol if own_vol > 0 else om['volume']
+            if om['has_breakdown']:
+                nodes[p_nid]['_breakdown'] = list(om['breakdown_sums'])
+            continue
+
         parties = [p for p in org_party_map.get(org_uid, []) if _is_real_party(p)]
         primary_party = parties[0] if parties else ''
         org_nid = fm_keys.make_node_id(org_uid)
@@ -1206,7 +1271,6 @@ def build_graph_for_year(
 
         p_nid = ''
         if _is_real_party(primary_party):
-            party_vol[primary_party] += om['volume']
             p_nid = fm_keys.make_node_id(get_party_uid(primary_party))
             ensure_node(
                 p_nid,
@@ -1252,11 +1316,7 @@ def build_graph_for_year(
         elif _is_real_party(primary_party) and p_nid:
             add_edge(p_nid, org_nid, 'affiliation', om['volume'], 1, org_lod, '政党紐づけ', om['src_pdf'], '', om['report_uid'])
 
-    # Update party & politician aggregated volumes
-    for pname, vol in party_vol.items():
-        pnid = fm_keys.make_node_id(get_party_uid(pname))
-        if pnid in nodes:
-            nodes[pnid]['total_volume'] = vol
+    # Update politician aggregated volumes (party nodes keep HQ's own volume)
     for pol_uid, (pin, pout) in pol_vol.items():
         pol_nid = fm_keys.make_node_id(pol_uid)
         if pol_nid in nodes:
@@ -1600,7 +1660,7 @@ def build_compact_d1_records(
                         peer_ids.append(peer_id)
             peer_tuples = [[vis_node_map[(fy, pid)][c] for c in STATIC_NODE_COLS] for pid in peer_ids]
             payload: List[Any] = [node_tuple, peer_tuples, edge_tuples, o_in, o_out]
-            if n.get('node_type') == 'organization' and n.get('_breakdown') is not None:
+            if n.get('node_type') in ('organization', 'party') and n.get('_breakdown') is not None:
                 payload.append(n['_breakdown'])
             return json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
 

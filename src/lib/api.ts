@@ -621,7 +621,7 @@ export function partitionDetailEdges(
   let incoming: GraphEdgeRow[];
   let outgoing: GraphEdgeRow[];
 
-  if (selectedNode.node_type === 'organization') {
+  if (selectedNode.node_type === 'organization' || selectedNode.node_type === 'party') {
     const primaryIn = rawIncoming.filter((e) => e.edge_type === 'income');
     const coveredSources = new Set(primaryIn.map((e) => e.source_id));
     incoming = [
