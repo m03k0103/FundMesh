@@ -373,6 +373,36 @@ def apply_radial_layout(
             pols_by_party[pkey].append(n)
 
     org_nodes = [n for n in nodes.values() if n['node_type'] == 'organization']
+    # Unaffiliated orgs donating to a party or party branch anchor near their top-donated party hub
+    # (without altering their neutral party_name='' or color='#64748B').
+    donated_party_amt: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for e in edges.values():
+        if e.get('edge_type') not in ('income', 'expense'):
+            continue
+        amt = int(e.get('amount') or 0)
+        if amt <= 0:
+            continue
+        src = nodes.get(e['source_id'])
+        tgt = nodes.get(e['target_id'])
+        if src is None or tgt is None or src is tgt:
+            continue
+        if src['node_type'] == 'organization' and not _is_real_party(src.get('party_name')):
+            if (
+                tgt['node_type'] == 'party'
+                or tgt.get('org_category') in ('政党', '政党の支部')
+            ) and _is_real_party(tgt.get('party_name')):
+                donated_party_amt[src['node_id']][tgt['party_name']] += amt
+    org_donated_party: Dict[str, str] = {}
+    for oid, pmap in donated_party_amt.items():
+        org_donated_party[oid] = max(
+            pmap.items(),
+            key=lambda kv: (
+                kv[1],
+                -(PARTY_LANE_ORDER.index(kv[0]) if kv[0] in PARTY_LANE_ORDER else 999),
+                kv[0],
+            ),
+        )[0]
+
     ext_party_polorgs = [
         n for n in nodes.values()
         if n['node_type'] not in ('party', 'politician', 'organization')
@@ -381,7 +411,7 @@ def apply_radial_layout(
     ]
     orgs_by_party_count: Dict[str, int] = defaultdict(int)
     for on in org_nodes:
-        okey = on['party_name'] if _is_real_party(on.get('party_name')) else ''
+        okey = (on['party_name'] if _is_real_party(on.get('party_name')) else '') or org_donated_party.get(on['node_id'], '')
         if int(on.get('lod_tier') or 3) in (1, 2):
             orgs_by_party_count[okey] += 1
     for en in ext_party_polorgs:
@@ -389,7 +419,7 @@ def apply_radial_layout(
             orgs_by_party_count[en['party_name']] += 1
     if not orgs_by_party_count:
         for on in org_nodes:
-            okey = on['party_name'] if _is_real_party(on.get('party_name')) else ''
+            okey = (on['party_name'] if _is_real_party(on.get('party_name')) else '') or org_donated_party.get(on['node_id'], '')
             orgs_by_party_count[okey] += 1
         for en in ext_party_polorgs:
             orgs_by_party_count[en['party_name']] += 1
@@ -398,7 +428,10 @@ def apply_radial_layout(
     hub_specs: List[Tuple[str, Optional[Dict[str, Any]]]] = [
         (pn['party_name'] or '', pn) for pn in party_nodes
     ]
-    if pols_by_party.get('') or any((on['party_name'] if _is_real_party(on.get('party_name')) else '') == '' for on in org_nodes):
+    if pols_by_party.get('') or any(
+        ((on['party_name'] if _is_real_party(on.get('party_name')) else '') or org_donated_party.get(on['node_id'], '')) == ''
+        for on in org_nodes
+    ):
         hub_specs.append(('', None))
 
     disc_radii: List[float] = []
@@ -450,7 +483,8 @@ def apply_radial_layout(
         if pol_anchor:
             anchor_id = pol_anchor
         else:
-            anchor_id = (party_uid_by_name.get(org_pname) or f'__hub__:{org_pname}') if org_pname else '__hub__:'
+            eff_pname = org_pname or org_donated_party.get(on['node_id'], '')
+            anchor_id = (party_uid_by_name.get(eff_pname) or f'__hub__:{eff_pname}') if eff_pname else '__hub__:'
         orgs_by_anchor[anchor_id].append(on)
 
     for anchor_id, olist in orgs_by_anchor.items():
@@ -1064,6 +1098,7 @@ def build_graph_for_year(
 
     # Load org -> party and org -> politician links
     org_party_map: Dict[str, List[str]] = defaultdict(list)
+    counterparty_party_map: Dict[str, str] = {}
     for r in conn.execute(
         '''SELECT opl.org_unique_entity_id, pt.party_name
            FROM org_party_links opl
@@ -1071,8 +1106,11 @@ def build_graph_for_year(
            ORDER BY opl.is_headquarters DESC'''
     ).fetchall():
         org_uid = _resolve_eid(r['org_unique_entity_id'], redirect_map)
-        if org_uid in active_orgs and r['party_name'] not in org_party_map[org_uid]:
-            org_party_map[org_uid].append(r['party_name'])
+        if org_uid in active_orgs:
+            if r['party_name'] not in org_party_map[org_uid]:
+                org_party_map[org_uid].append(r['party_name'])
+        elif org_uid not in counterparty_party_map and r['party_name']:
+            counterparty_party_map[org_uid] = r['party_name']
 
     org_pol_map: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     org_pol_seen: Dict[str, set[str]] = defaultdict(set)
@@ -1344,7 +1382,7 @@ def build_graph_for_year(
             donor_uid = _resolve_eid(ir['donor_unique_entity_id'], redirect_map)
             dnid = fm_keys.make_node_id(donor_uid)
 
-            if donor_uid in active_orgs:
+            if donor_uid in active_orgs or (donor_uid in pol_info and dnid in nodes):
                 elod = 1 if amt >= 1_000_000 else 2
                 add_edge(dnid, org_nid, 'income', amt, cnt, elod, edge_cat, ir['src_pdf'], ir['src_pdf_url'], rep_uid)
                 continue
@@ -1358,22 +1396,23 @@ def build_graph_for_year(
                 elod = 2 if amt >= 500_000 else 3
                 eff_occ = occ_raw if occ_raw != '職業未記載' else (emeta.get('occupation') or '職業未記載')
                 display_label = f'個人（{eff_pref}・{eff_occ}）' if anonymize_individuals else (emeta.get('canonical_name') or dname)
+                inferred_party = ''
                 node_cat = '個人'
                 node_occ = eff_occ
             elif bucket == 'political_org':
                 ntype = 'corp'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                 display_label = emeta.get('canonical_name') or dname
-                inferred_party = infer_party_from_org_label(display_label)
+                inferred_party = counterparty_party_map.get(donor_uid) or infer_party_from_org_label(display_label)
                 dcolor = party_color_map.get(inferred_party, '#8B5CF6') if inferred_party else '#8B5CF6'
                 node_cat = '政治団体'
                 node_occ = ir['occ']
             else:
                 ntype = 'corp'
-                dcolor = '#F59E0B'
                 elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                 display_label = emeta.get('canonical_name') or dname
-                inferred_party = ''
+                inferred_party = counterparty_party_map.get(donor_uid) or ''
+                dcolor = party_color_map.get(inferred_party, '#F59E0B') if inferred_party else '#F59E0B'
                 node_cat = dtype
                 node_occ = ir['occ']
 
@@ -1381,7 +1420,7 @@ def build_graph_for_year(
                 dnid,
                 node_type=ntype,
                 label=display_label,
-                party_name=inferred_party if bucket == 'political_org' else '',
+                party_name=inferred_party,
                 color=dcolor,
                 lod_tier=elod,
                 org_category=node_cat,
@@ -1433,8 +1472,8 @@ def build_graph_for_year(
 
             is_indiv_anon = False
             cand_payee_names: List[str] = [rname]
-            if rec_org_uid and rec_org_uid in active_orgs:
-                rnid = fm_keys.make_node_id(rec_org_uid)
+            if (rec_org_uid and rec_org_uid in active_orgs) or (payee_uid in pol_info and fm_keys.make_node_id(payee_uid) in nodes):
+                rnid = fm_keys.make_node_id(rec_org_uid if (rec_org_uid and rec_org_uid in active_orgs) else payee_uid)
                 elod = 1 if amt >= 1_000_000 else 2
             else:
                 target_uid = payee_uid or rec_org_uid
@@ -1462,16 +1501,16 @@ def build_graph_for_year(
                     ntype = 'corp'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                     exp_label = emeta.get('canonical_name') or rname
-                    exp_party = infer_party_from_org_label(exp_label)
+                    exp_party = counterparty_party_map.get(target_uid) or infer_party_from_org_label(exp_label)
                     rcolor = party_color_map.get(exp_party, '#8B5CF6') if exp_party else '#8B5CF6'
                     node_cat = '政治団体'
                     node_occ = ''
                 else:
                     ntype = 'corp'
-                    rcolor = '#F59E0B'
                     elod = 1 if amt >= 1_000_000 else (2 if amt >= 100_000 else 3)
                     exp_label = emeta.get('canonical_name') or rname
-                    exp_party = ''
+                    exp_party = counterparty_party_map.get(target_uid) or ''
+                    rcolor = party_color_map.get(exp_party, '#F59E0B') if exp_party else '#F59E0B'
                     node_cat = rtype
                     node_occ = ''
                 ensure_node(
