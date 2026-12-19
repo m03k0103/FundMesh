@@ -58,7 +58,6 @@ export const App: React.FC = () => {
   const [worldBounds, setWorldBounds] = useState<WorldBounds | null>(null);
   const [viewport, setViewport] = useState<ViewportState | null>(null);
   const [graphRevision, setGraphRevision] = useState(0);
-  const [activeTileCount, setActiveTileCount] = useState(0);
   const [loadedStats, setLoadedStats] = useState({ nodes: 0, edges: 0, stage: '全体俯瞰 (Tier 1)', isLoading: true });
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -66,6 +65,8 @@ export const App: React.FC = () => {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
+  const [headerBottom, setHeaderBottom] = useState(124);
+  const [legendOpen, setLegendOpen] = useState(true);
 
   const [neighborEdges, setNeighborEdges] = useState<GraphEdgeRow[]>([]);
   const [neighborOtherAmounts, setNeighborOtherAmounts] = useState<{ income: number; expense: number }>({
@@ -77,8 +78,6 @@ export const App: React.FC = () => {
 
   const syncStats = useCallback((stageOverride?: string, isLoadingFlag?: boolean) => {
     const g = graphRef.current;
-    const tileCount = sourceManagerRef.current.getActiveTileKeys().length;
-    setActiveTileCount(tileCount);
     setGraphRevision((r) => r + 1);
     setLoadedStats((prev) => ({
       nodes: g.order,
@@ -122,7 +121,6 @@ export const App: React.FC = () => {
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
     setLoadError(null);
-    setActiveTileCount(0);
     setGraphRevision((r) => r + 1);
     setLoadedStats({ nodes: 0, edges: 0, stage: '全体俯瞰 (Tier 1)', isLoading: true });
 
@@ -348,6 +346,8 @@ export const App: React.FC = () => {
     return g.getNodeAttribute(nodeId, 'raw') as GraphNodeRow | undefined;
   }, []);
 
+  const isDetailOpen = Boolean(selectedNode || selectedEdge);
+
   return (
     <div className="w-screen h-screen relative overflow-hidden">
       <HeaderBar
@@ -356,7 +356,6 @@ export const App: React.FC = () => {
         filters={filters}
         theme={theme}
         loadedStats={loadedStats}
-        activeTileCount={activeTileCount}
         onChangeFilters={(patch) => {
           if (patch.fiscalYear && patch.fiscalYear !== filters.fiscalYear) {
             setSelectedNodeId(null);
@@ -366,10 +365,14 @@ export const App: React.FC = () => {
         }}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onSelectSearchResult={handleSelectSearchResult}
+        onHeightChange={setHeaderBottom}
       />
 
       {loadError && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-rose-600 text-white text-xs shadow-lg">
+        <div
+          className="fixed left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-rose-600 text-white text-xs shadow-lg"
+          style={{ top: `${headerBottom + 10}px` }}
+        >
           {loadError}
         </div>
       )}
@@ -387,6 +390,7 @@ export const App: React.FC = () => {
         onSelectNode={setSelectedNodeId}
         onSelectEdge={setSelectedEdgeId}
         onViewportChange={setViewport}
+        isDetailOpen={isDetailOpen}
       />
 
       <DetailPopup
@@ -398,6 +402,7 @@ export const App: React.FC = () => {
         otherExpenseAmount={neighborOtherAmounts.expense}
         breakdown={neighborBreakdown}
         isLoadingNeighbors={isLoadingNeighbors}
+        topOffset={headerBottom + 10}
         onClose={() => {
           setSelectedNodeId(null);
           setSelectedEdgeId(null);
@@ -405,30 +410,60 @@ export const App: React.FC = () => {
         onFocusNode={handleFocusNode}
       />
 
-      {/* Bottom-left Legend & Policy Notice */}
-      <div className="fixed bottom-5 left-5 z-20 glass-panel rounded-xl px-3.5 py-2.5 text-[11px] shadow-lg flex flex-col gap-1.5 max-w-[78vw] pointer-events-none select-none">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
-            <span>収入（IN →）</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--expense-color)' }} />
-            <span>支出（OUT →）</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-500" />
-            <span>法人</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full inline-block bg-slate-400" />
-            <span>個人</span>
-          </span>
-          <span className="opacity-70">※ 左側:資金提供 / 中央:政党・議員・政治団体 / 右側:支出先</span>
-        </div>
-        <div className="text-[10px] opacity-75 leading-relaxed border-t pt-1" style={{ borderColor: 'var(--border-color)' }}>
-          ※ 現在データ調整中のため表示内容は正確ではありません ｜ 出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 公開版では個人は「個人（都道府県・職業）」等として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
-        </div>
+      {/* Bottom-left Collapsible Legend & Policy Notice */}
+      <div
+        className={`fixed bottom-5 left-5 z-20 glass-panel rounded-xl text-[11px] shadow-lg pointer-events-auto select-none transition-[max-width] duration-200 ${
+          isDetailOpen ? 'max-w-[calc(100vw-110px)] sm:max-w-[calc(100vw-496px)]' : 'max-w-[calc(100vw-96px)]'
+        }`}
+      >
+        {legendOpen ? (
+          <div className="px-3.5 py-2.5 flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--income-color)' }} />
+                  <span>収入（IN →）</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: 'var(--expense-color)' }} />
+                  <span>支出（OUT →）</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block bg-amber-500" />
+                  <span>法人</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full inline-block bg-slate-400" />
+                  <span>個人</span>
+                </span>
+                <span className="opacity-70">※ 左側:資金提供 / 中央:政党・議員・政治団体 / 右側:支出先</span>
+              </div>
+              <button
+                id="toggle-legend"
+                type="button"
+                onClick={() => setLegendOpen(false)}
+                aria-expanded={true}
+                className="text-[10px] px-1.5 py-0.5 rounded border hover:bg-slate-500/15 cursor-pointer shrink-0 opacity-80 hover:opacity-100"
+                style={{ borderColor: 'var(--border-color)' }}
+              >
+                隠す
+              </button>
+            </div>
+            <div className="text-[10px] opacity-75 leading-relaxed border-t pt-1" style={{ borderColor: 'var(--border-color)' }}>
+              出典: 総務省・都道府県選管公表「政治資金収支報告書」OCR抽出データ ｜ 公開版では個人は「個人（都道府県・職業）」等として匿名化表示しています ｜ 自動抽出データのため一次情報は各出典PDFをご確認ください
+            </div>
+          </div>
+        ) : (
+          <button
+            id="toggle-legend"
+            type="button"
+            onClick={() => setLegendOpen(true)}
+            aria-expanded={false}
+            className="px-3 py-1.5 text-[11px] font-medium hover:bg-slate-500/15 rounded-xl cursor-pointer"
+          >
+            凡例を表示
+          </button>
+        )}
       </div>
     </div>
   );

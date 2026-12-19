@@ -20,6 +20,7 @@ interface GraphStageProps {
   onSelectNode: (nodeId: string | null) => void;
   onSelectEdge: (edgeId: string | null) => void;
   onViewportChange?: (vp: ViewportState) => void;
+  isDetailOpen?: boolean;
 }
 
 export const GraphStage: React.FC<GraphStageProps> = ({
@@ -35,6 +36,7 @@ export const GraphStage: React.FC<GraphStageProps> = ({
   onSelectNode,
   onSelectEdge,
   onViewportChange,
+  isDetailOpen = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const sigmaRef = useRef<Sigma | null>(null);
@@ -435,7 +437,11 @@ export const GraphStage: React.FC<GraphStageProps> = ({
       <div ref={containerRef} className="w-full h-full" />
 
       {/* Bottom-right PodGraph-style Zoom Controls */}
-      <div className="fixed bottom-5 right-5 z-20 flex flex-col gap-1.5 glass-panel rounded-xl p-1.5 shadow-lg">
+      <div
+        className={`fixed bottom-5 z-20 flex flex-col gap-1.5 glass-panel rounded-xl p-1.5 shadow-lg transition-[right] duration-200 ${
+          isDetailOpen ? 'right-5 sm:right-[428px]' : 'right-5'
+        }`}
+      >
         <button
           type="button"
           onClick={handleZoomIn}

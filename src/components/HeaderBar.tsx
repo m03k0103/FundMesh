@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle, Loader2 } from 'lucide-react';
+import { Search, Sun, Moon, Network, ExternalLink, X, AlertTriangle, Loader2, SlidersHorizontal, ChevronDown, ChevronUp } from 'lucide-react';
 import type { FilterState, GraphNodeRow, MetaYear, ThemeMode } from '../types/graph';
 import { isSearchIndexReady, preloadSearchIndex, searchNodes } from '../lib/api';
 import { formatPrefectureDisplay, formatYenCompact, getNodeTypeLabel, getPartyFormalName } from '../lib/format';
@@ -10,10 +10,10 @@ interface HeaderBarProps {
   filters: FilterState;
   theme: ThemeMode;
   loadedStats: { nodes: number; edges: number; stage: string; isLoading: boolean };
-  activeTileCount: number;
   onChangeFilters: (patch: Partial<FilterState>) => void;
   onToggleTheme: () => void;
   onSelectSearchResult: (node: GraphNodeRow) => void;
+  onHeightChange?: (bottomPx: number) => void;
 }
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -22,10 +22,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   filters,
   theme,
   loadedStats,
-  activeTileCount,
   onChangeFilters,
   onToggleTheme,
   onSelectSearchResult,
+  onHeightChange,
 }) => {
   const [query, setQuery] = useState('');
   const [isComposing, setIsComposing] = useState(false);
@@ -33,9 +33,39 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [open, setOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(true);
+  const headerRef = useRef<HTMLElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+
+  const activeFilterCount =
+    (filters.party !== 'all' ? 1 : 0) +
+    (filters.flowFilter !== 'all' ? 1 : 0) +
+    (filters.flowFilter !== 'income' && filters.expenseCategoryFilter !== 'all' ? 1 : 0) +
+    (filters.minAmount > 0 ? 1 : 0) +
+    (!filters.showIndividuals ? 1 : 0) +
+    (!filters.showEdges ? 1 : 0);
+
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || !onHeightChange) return;
+    const report = () => {
+      onHeightChange(Math.ceil(el.getBoundingClientRect().bottom));
+    };
+    report();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', report);
+      return () => window.removeEventListener('resize', report);
+    }
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    window.addEventListener('resize', report);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', report);
+    };
+  }, [onHeightChange]);
 
   const runSearchNow = useCallback(
     async (rawQuery: string) => {
@@ -125,39 +155,31 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   }, []);
 
   return (
-    <header className="fixed top-3 left-3 right-3 z-30 glass-panel rounded-2xl px-4 py-2.5 shadow-xl flex flex-wrap items-center gap-3 justify-between">
-      {/* Brand + Giin link */}
-      <div className="flex items-center gap-2.5">
-        <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow">
-          <Network className="w-4 h-4" />
-        </div>
-        <div>
-          <div className="font-bold text-sm leading-tight tracking-tight flex items-center gap-2">
-            <span>FundMesh</span>
-            <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-400">
-              政治資金フロー
-            </span>
-            <span
-              className="text-[11px] font-semibold px-1.5 py-0.5 rounded border"
-              style={{
-                backgroundColor: 'var(--notice-bg)',
-                borderColor: 'var(--notice-border)',
-                color: 'var(--notice-text)',
-              }}
-            >
-              データ調整中
-            </span>
+    <header
+      ref={headerRef}
+      className="fixed top-3 left-3 right-3 z-30 glass-panel rounded-2xl px-4 py-2 shadow-xl flex flex-col gap-2"
+    >
+      {/* Top 1-row bar: Title | Search | Compact Actions */}
+      <div className="flex flex-wrap items-center gap-3 justify-between">
+        {/* Product Title */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow">
+            <Network className="w-4 h-4" />
           </div>
-          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-            {loadedStats.isLoading
-              ? `読込中 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`
-              : `読込済 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`}
+          <div>
+            <div className="font-bold text-sm leading-tight tracking-tight">
+              政治資金フロー可視化ツール
+            </div>
+            <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+              {loadedStats.isLoading
+                ? `読込中 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`
+                : `読込済 (${loadedStats.stage}): ${loadedStats.nodes.toLocaleString()}ノード / ${loadedStats.edges.toLocaleString()}エッジ`}
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Search Box */}
-      <div ref={boxRef} className="relative flex-1 min-w-[210px] max-w-[340px]">
+        {/* Search Box */}
+        <div ref={boxRef} className="relative flex-1 min-w-[200px] max-w-[380px]">
         <div className="relative flex items-center">
           <Search className="w-4 h-4 absolute left-2.5 opacity-60 pointer-events-none" />
           <input
@@ -256,141 +278,165 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         )}
       </div>
 
-      {/* Filters & Controls */}
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <select
-          id="filter-year"
-          value={filters.fiscalYear}
-          onChange={(e) => onChangeFilters({ fiscalYear: e.target.value })}
-          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
-          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
-          aria-label="対象年度"
-        >
-          {years.map((y) => (
-            <option key={y.fiscal_year} value={y.fiscal_year}>
-              {y.label} ({y.org_count}団体)
-            </option>
-          ))}
-        </select>
+        {/* Compact Actions */}
+        <div className="flex items-center gap-2 text-xs shrink-0">
+          <button
+            id="toggle-filters"
+            type="button"
+            onClick={() => setFiltersOpen((v) => !v)}
+            aria-expanded={filtersOpen}
+            aria-controls="header-filters-row"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border hover:bg-slate-500/15 transition-colors cursor-pointer"
+            style={{
+              backgroundColor: filtersOpen ? 'var(--bg-subtle)' : undefined,
+              borderColor: activeFilterCount > 0 ? 'var(--accent)' : 'var(--border-color)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>フィルタ</span>
+            {activeFilterCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-blue-600 text-white leading-tight">
+                {activeFilterCount}
+              </span>
+            )}
+            {filtersOpen ? <ChevronUp className="w-3.5 h-3.5 opacity-70" /> : <ChevronDown className="w-3.5 h-3.5 opacity-70" />}
+          </button>
 
-        <select
-          id="filter-party"
-          value={filters.party}
-          onChange={(e) => onChangeFilters({ party: e.target.value })}
-          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
-          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
-          aria-label="政党フィルタ"
-        >
-          <option value="all">全政党</option>
-          {parties.map((p) => (
-            <option key={p.party_name} value={p.party_name}>
-              {p.party_name} ({p.node_count})
-            </option>
-          ))}
-        </select>
+          <a
+            href="https://giin.sibw.dev/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border hover:opacity-80 transition-opacity"
+            style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
+            title="国会議員ダッシュボード (Giin) を開く"
+          >
+            <span>Giin</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
 
-        <select
-          id="filter-flow"
-          value={filters.flowFilter}
-          onChange={(e) => onChangeFilters({ flowFilter: e.target.value as FilterState['flowFilter'] })}
-          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
-          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
-          aria-label="収支フィルタ"
-        >
-          <option value="all">収入・支出 すべて</option>
-          <option value="income">収入のみ</option>
-          <option value="expense">支出のみ</option>
-        </select>
+          <button
+            id="theme-toggle"
+            type="button"
+            onClick={onToggleTheme}
+            title="テーマ切替"
+            aria-label="テーマ切替"
+            className="p-1.5 rounded-lg border hover:bg-slate-500/20 transition-colors cursor-pointer"
+            style={{ borderColor: 'var(--border-color)' }}
+          >
+            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
+      </div>
 
-        {filters.flowFilter !== 'income' && (
+      {/* Collapsible Filter Controls */}
+      {filtersOpen && (
+        <div
+          id="header-filters-row"
+          className="flex flex-wrap items-center gap-2 text-xs pt-2 border-t"
+          style={{ borderColor: 'var(--border-color)' }}
+        >
           <select
-            id="filter-expense-category"
-            value={filters.expenseCategoryFilter}
-            onChange={(e) =>
-              onChangeFilters({ expenseCategoryFilter: e.target.value as FilterState['expenseCategoryFilter'] })
-            }
+            id="filter-year"
+            value={filters.fiscalYear}
+            onChange={(e) => onChangeFilters({ fiscalYear: e.target.value })}
             className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
             style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
-            aria-label="支出区分フィルタ"
+            aria-label="対象年度"
           >
-            <option value="all">支出区分: すべて</option>
-            <option value="donation">寄附・交付金</option>
-            <option value="political">政治活動費</option>
-            <option value="operating">経常経費</option>
+            {years.map((y) => (
+              <option key={y.fiscal_year} value={y.fiscal_year}>
+                {y.label} ({y.org_count}団体)
+              </option>
+            ))}
           </select>
-        )}
 
-        <select
-          id="filter-min-amount"
-          value={String(filters.minAmount)}
-          onChange={(e) => onChangeFilters({ minAmount: Number(e.target.value) })}
-          className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
-          style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
-          aria-label="金額下限"
-        >
-          <option value="0">金額下限なし</option>
-          <option value="100000">10万円以上</option>
-          <option value="500000">50万円以上</option>
-          <option value="1000000">100万円以上</option>
-          <option value="5000000">500万円以上</option>
-        </select>
+          <select
+            id="filter-party"
+            value={filters.party}
+            onChange={(e) => onChangeFilters({ party: e.target.value })}
+            className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+            aria-label="政党フィルタ"
+          >
+            <option value="all">全政党</option>
+            {parties.map((p) => (
+              <option key={p.party_name} value={p.party_name}>
+                {p.party_name} ({p.node_count})
+              </option>
+            ))}
+          </select>
 
-        <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none" style={{ borderColor: 'var(--border-color)' }}>
-          <input
-            type="checkbox"
-            checked={filters.showIndividuals}
-            onChange={(e) => onChangeFilters({ showIndividuals: e.target.checked })}
-          />
-          <span>個人</span>
-        </label>
+          <select
+            id="filter-flow"
+            value={filters.flowFilter}
+            onChange={(e) => onChangeFilters({ flowFilter: e.target.value as FilterState['flowFilter'] })}
+            className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+            aria-label="収支フィルタ"
+          >
+            <option value="all">収入・支出 すべて</option>
+            <option value="income">収入のみ</option>
+            <option value="expense">支出のみ</option>
+          </select>
 
-        <label
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none"
-          style={{ borderColor: 'var(--border-color)' }}
-          title="エッジ（資金フロー線）の表示／非表示を切り替えます"
-        >
-          <input
-            id="filter-show-edges"
-            type="checkbox"
-            checked={filters.showEdges}
-            onChange={(e) => onChangeFilters({ showEdges: e.target.checked })}
-          />
-          <span>エッジ</span>
-        </label>
+          {filters.flowFilter !== 'income' && (
+            <select
+              id="filter-expense-category"
+              value={filters.expenseCategoryFilter}
+              onChange={(e) =>
+                onChangeFilters({ expenseCategoryFilter: e.target.value as FilterState['expenseCategoryFilter'] })
+              }
+              className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+              aria-label="支出区分フィルタ"
+            >
+              <option value="all">支出区分: すべて</option>
+              <option value="donation">寄附・交付金</option>
+              <option value="political">政治活動費</option>
+              <option value="operating">経常経費</option>
+            </select>
+          )}
 
-        <span
-          id="viewport-lod-badge"
-          className="px-2.5 py-1.5 rounded-lg border text-[11px] font-medium select-none"
-          style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
-          title="表示倍率・移動範囲に応じて詳細タイルを自動読込します"
-        >
-          {activeTileCount > 0 ? `タイル表示中 (${activeTileCount}枚)` : '拡大で詳細自動読込'}
-        </span>
+          <select
+            id="filter-min-amount"
+            value={String(filters.minAmount)}
+            onChange={(e) => onChangeFilters({ minAmount: Number(e.target.value) })}
+            className="px-2 py-1.5 rounded-lg border text-xs cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+            aria-label="金額下限"
+          >
+            <option value="0">金額下限なし</option>
+            <option value="100000">10万円以上</option>
+            <option value="500000">50万円以上</option>
+            <option value="1000000">100万円以上</option>
+            <option value="5000000">500万円以上</option>
+          </select>
 
-        <a
-          href="https://giin.sibw.dev/"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border hover:opacity-80 transition-opacity"
-          style={{ borderColor: 'var(--border-color)', color: 'var(--text-secondary)' }}
-          title="国会議員ダッシュボード (Giin) を開く"
-        >
-          <span>Giin</span>
-          <ExternalLink className="w-3 h-3" />
-        </a>
+          <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none" style={{ borderColor: 'var(--border-color)' }}>
+            <input
+              type="checkbox"
+              checked={filters.showIndividuals}
+              onChange={(e) => onChangeFilters({ showIndividuals: e.target.checked })}
+            />
+            <span>個人</span>
+          </label>
 
-        <button
-          id="theme-toggle"
-          type="button"
-          onClick={onToggleTheme}
-          title="テーマ切替"
-          aria-label="テーマ切替"
-          className="p-1.5 rounded-lg border hover:bg-slate-500/20 transition-colors cursor-pointer"
-          style={{ borderColor: 'var(--border-color)' }}
-        >
-          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
-      </div>
+          <label
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer select-none"
+            style={{ borderColor: 'var(--border-color)' }}
+            title="エッジ（資金フロー線）の表示／非表示を切り替えます"
+          >
+            <input
+              id="filter-show-edges"
+              type="checkbox"
+              checked={filters.showEdges}
+              onChange={(e) => onChangeFilters({ showEdges: e.target.checked })}
+            />
+            <span>エッジ</span>
+          </label>
+        </div>
+      )}
 
       {/* WIP Data Disclaimer Banner */}
       <div

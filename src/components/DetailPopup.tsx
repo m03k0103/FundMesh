@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check, AlertTriangle, Building2 } from 'lucide-react';
+import { X, ArrowDownLeft, ArrowUpRight, Crosshair, FileText, ExternalLink, Flag, Trash2, Check, AlertTriangle, Building2, Search } from 'lucide-react';
 import type { FeedbackIssueType, GraphEdgeRow, GraphNodeRow, OcrFeedbackItem, OrgCategoryBreakdown } from '../types/graph';
 import {
   aggregateCounterpartyFlows,
@@ -26,9 +26,12 @@ interface DetailPopupProps {
   otherExpenseAmount?: number;
   breakdown?: OrgCategoryBreakdown | null;
   isLoadingNeighbors: boolean;
+  topOffset?: number;
   onClose: () => void;
   onFocusNode: (nodeId: string) => void;
 }
+
+const DEFAULT_LIST_LIMIT = 25;
 
 export const DetailPopup: React.FC<DetailPopupProps> = ({
   selectedNode,
@@ -37,6 +40,7 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   neighborEdges,
   breakdown = null,
   isLoadingNeighbors,
+  topOffset = 136,
   onClose,
   onFocusNode,
 }) => {
@@ -46,6 +50,21 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
   const [noteInput, setNoteInput] = useState('');
   const [savingFeedback, setSavingFeedback] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [incomingLimit, setIncomingLimit] = useState(DEFAULT_LIST_LIMIT);
+  const [outgoingLimit, setOutgoingLimit] = useState(DEFAULT_LIST_LIMIT);
+  const [affiliationsLimit, setAffiliationsLimit] = useState(DEFAULT_LIST_LIMIT);
+  const [incomingFilter, setIncomingFilter] = useState('');
+  const [outgoingFilter, setOutgoingFilter] = useState('');
+  const [affiliationsFilter, setAffiliationsFilter] = useState('');
+
+  useEffect(() => {
+    setIncomingLimit(DEFAULT_LIST_LIMIT);
+    setOutgoingLimit(DEFAULT_LIST_LIMIT);
+    setAffiliationsLimit(DEFAULT_LIST_LIMIT);
+    setIncomingFilter('');
+    setOutgoingFilter('');
+    setAffiliationsFilter('');
+  }, [selectedNode?.node_id]);
 
   useEffect(() => {
     if (!isLocalHost || !selectedNode) {
@@ -72,7 +91,10 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
     const src = getNodeById(selectedEdge.source_id);
     const tgt = getNodeById(selectedEdge.target_id);
     return (
-      <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-96 glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
+      <aside
+        className="fixed right-4 z-40 w-80 sm:w-96 glass-panel rounded-2xl p-4 shadow-2xl overflow-y-auto"
+        style={{ top: `${topOffset}px`, maxHeight: `calc(100vh - ${topOffset + 16}px)` }}
+      >
         <div className="flex items-start justify-between gap-2 mb-3">
           <div>
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-400">
@@ -179,8 +201,46 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
       ]
     : [];
 
+  const incomeQuery = incomingFilter.trim().toLowerCase();
+  const filteredIncoming = incomeQuery
+    ? incoming.filter((e) => {
+        const peer = getNodeById(e.source_id);
+        return (
+          (peer?.label || e.source_id).toLowerCase().includes(incomeQuery) ||
+          (e.category || '').toLowerCase().includes(incomeQuery)
+        );
+      })
+    : incoming;
+
+  const outgoingQuery = outgoingFilter.trim().toLowerCase();
+  const filteredOutgoing = outgoingQuery
+    ? outgoing.filter((e) => {
+        const peer = getNodeById(e.target_id);
+        return (
+          (peer?.label || e.target_id).toLowerCase().includes(outgoingQuery) ||
+          (e.category || '').toLowerCase().includes(outgoingQuery)
+        );
+      })
+    : outgoing;
+
+  const affiliationsQuery = affiliationsFilter.trim().toLowerCase();
+  const filteredAffiliations = affiliationsQuery
+    ? affiliations.filter((e) => {
+        const peerId = e.source_id === selectedNode.node_id ? e.target_id : e.source_id;
+        const peer = getNodeById(peerId);
+        const typeLabel = peer ? getNodeTypeLabel(peer.node_type, peer.org_category) : '';
+        return (
+          (peer?.label || peerId).toLowerCase().includes(affiliationsQuery) ||
+          typeLabel.toLowerCase().includes(affiliationsQuery)
+        );
+      })
+    : affiliations;
+
   return (
-    <aside className="fixed top-[164px] right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl max-h-[calc(100vh-184px)] overflow-y-auto">
+    <aside
+      className="fixed right-4 z-40 w-80 sm:w-[400px] glass-panel rounded-2xl p-4 shadow-2xl overflow-y-auto"
+      style={{ top: `${topOffset}px`, maxHeight: `calc(100vh - ${topOffset + 16}px)` }}
+    >
       <div className="flex items-start justify-between gap-2 mb-3">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -381,33 +441,87 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
           {/* Incoming list */}
           <div>
             <div className="font-bold text-[11px] mb-1.5 flex items-center justify-between" style={{ color: 'var(--income-color)' }}>
-              <span>主な収入元 ({incoming.length}件)</span>
+              <span>
+                主な収入元 ({incomeQuery ? `${filteredIncoming.length} / ${incoming.length}` : incoming.length}件)
+              </span>
             </div>
+            {incoming.length > 10 && (
+              <div className="relative flex items-center mb-1.5">
+                <Search className="w-3 h-3 absolute left-2 opacity-60 pointer-events-none" />
+                <input
+                  id="detail-filter-incoming"
+                  type="text"
+                  value={incomingFilter}
+                  onChange={(e) => {
+                    setIncomingFilter(e.target.value);
+                    setIncomingLimit(DEFAULT_LIST_LIMIT);
+                  }}
+                  placeholder="収入元を絞り込み..."
+                  aria-label="主な収入元を絞り込み"
+                  className="w-full pl-6 pr-6 py-1 rounded-lg border text-[11px] outline-none"
+                  style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+                />
+                {incomingFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setIncomingFilter('')}
+                    aria-label="収入元絞り込みクリア"
+                    className="absolute right-1.5 opacity-60 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
             {incoming.length === 0 ? (
               <div className="text-[11px] opacity-60">収入エッジなし</div>
+            ) : filteredIncoming.length === 0 ? (
+              <div className="text-[11px] opacity-60">一致する収入元がありません</div>
             ) : (
-              <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
-                {incoming.slice(0, 25).map((e) => {
-                  const peer = getNodeById(e.source_id);
-                  return (
+              <>
+                <div className="space-y-1 max-h-56 overflow-y-auto pr-1">
+                  {filteredIncoming.slice(0, incomingLimit).map((e) => {
+                    const peer = getNodeById(e.source_id);
+                    return (
+                      <button
+                        key={e.edge_id}
+                        type="button"
+                        onClick={() => onFocusNode(e.source_id)}
+                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-blue-500/10 flex items-center justify-between gap-2 cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-subtle)' }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{peer ? peer.label : e.source_id}</div>
+                          {e.category && (
+                            <div className="text-[10px] opacity-65 truncate">{e.category}</div>
+                          )}
+                        </div>
+                        <span className="font-mono text-[11px] shrink-0">{formatYen(e.amount)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {filteredIncoming.length > incomingLimit && (
+                  <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
                     <button
-                      key={e.edge_id}
                       type="button"
-                      onClick={() => onFocusNode(e.source_id)}
-                      className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-blue-500/10 flex items-center justify-between gap-2 cursor-pointer"
-                      style={{ backgroundColor: 'var(--bg-subtle)' }}
+                      onClick={() => setIncomingLimit((n) => n + DEFAULT_LIST_LIMIT)}
+                      className="flex-1 px-2 py-1 rounded-lg border hover:bg-blue-500/10 cursor-pointer"
+                      style={{ borderColor: 'var(--border-color)' }}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate">{peer ? peer.label : e.source_id}</div>
-                        {e.category && (
-                          <div className="text-[10px] opacity-65 truncate">{e.category}</div>
-                        )}
-                      </div>
-                      <span className="font-mono text-[11px] shrink-0">{formatYen(e.amount)}</span>
+                      さらに表示 (+{Math.min(DEFAULT_LIST_LIMIT, filteredIncoming.length - incomingLimit)}件 / 残 {filteredIncoming.length - incomingLimit}件)
                     </button>
-                  );
-                })}
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => setIncomingLimit(filteredIncoming.length)}
+                      className="px-2 py-1 rounded-lg border hover:bg-blue-500/10 cursor-pointer shrink-0"
+                      style={{ borderColor: 'var(--border-color)' }}
+                    >
+                      すべて ({filteredIncoming.length}件)
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -429,61 +543,170 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
           {/* Outgoing list */}
           <div>
             <div className="font-bold text-[11px] mb-1.5 flex items-center justify-between" style={{ color: 'var(--expense-color)' }}>
-              <span>主な支出先 ({outgoing.length}件)</span>
+              <span>
+                主な支出先 ({outgoingQuery ? `${filteredOutgoing.length} / ${outgoing.length}` : outgoing.length}件)
+              </span>
             </div>
+            {outgoing.length > 10 && (
+              <div className="relative flex items-center mb-1.5">
+                <Search className="w-3 h-3 absolute left-2 opacity-60 pointer-events-none" />
+                <input
+                  id="detail-filter-outgoing"
+                  type="text"
+                  value={outgoingFilter}
+                  onChange={(e) => {
+                    setOutgoingFilter(e.target.value);
+                    setOutgoingLimit(DEFAULT_LIST_LIMIT);
+                  }}
+                  placeholder="支出先を絞り込み..."
+                  aria-label="主な支出先を絞り込み"
+                  className="w-full pl-6 pr-6 py-1 rounded-lg border text-[11px] outline-none"
+                  style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+                />
+                {outgoingFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setOutgoingFilter('')}
+                    aria-label="支出先絞り込みクリア"
+                    className="absolute right-1.5 opacity-60 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
             {outgoing.length === 0 ? (
               <div className="text-[11px] opacity-60">支出エッジなし</div>
+            ) : filteredOutgoing.length === 0 ? (
+              <div className="text-[11px] opacity-60">一致する支出先がありません</div>
             ) : (
-              <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
-                {outgoing.slice(0, 25).map((e) => {
-                  const peer = getNodeById(e.target_id);
-                  return (
+              <>
+                <div className="space-y-1 max-h-56 overflow-y-auto pr-1">
+                  {filteredOutgoing.slice(0, outgoingLimit).map((e) => {
+                    const peer = getNodeById(e.target_id);
+                    return (
+                      <button
+                        key={e.edge_id}
+                        type="button"
+                        onClick={() => onFocusNode(e.target_id)}
+                        className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-rose-500/10 flex items-center justify-between gap-2 cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-subtle)' }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{peer ? peer.label : e.target_id}</div>
+                          {e.category && (
+                            <div className="text-[10px] opacity-65 truncate">{e.category}</div>
+                          )}
+                        </div>
+                        <span className="font-mono text-[11px] shrink-0">{formatYen(e.amount)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {filteredOutgoing.length > outgoingLimit && (
+                  <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
                     <button
-                      key={e.edge_id}
+                      id="detail-more-outgoing"
                       type="button"
-                      onClick={() => onFocusNode(e.target_id)}
-                      className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-rose-500/10 flex items-center justify-between gap-2 cursor-pointer"
-                      style={{ backgroundColor: 'var(--bg-subtle)' }}
+                      onClick={() => setOutgoingLimit((n) => n + DEFAULT_LIST_LIMIT)}
+                      className="flex-1 px-2 py-1 rounded-lg border hover:bg-rose-500/10 cursor-pointer"
+                      style={{ borderColor: 'var(--border-color)' }}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate">{peer ? peer.label : e.target_id}</div>
-                        {e.category && (
-                          <div className="text-[10px] opacity-65 truncate">{e.category}</div>
-                        )}
-                      </div>
-                      <span className="font-mono text-[11px] shrink-0">{formatYen(e.amount)}</span>
+                      さらに表示 (+{Math.min(DEFAULT_LIST_LIMIT, filteredOutgoing.length - outgoingLimit)}件 / 残 {filteredOutgoing.length - outgoingLimit}件)
                     </button>
-                  );
-                })}
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => setOutgoingLimit(filteredOutgoing.length)}
+                      className="px-2 py-1 rounded-lg border hover:bg-rose-500/10 cursor-pointer shrink-0"
+                      style={{ borderColor: 'var(--border-color)' }}
+                    >
+                      すべて ({filteredOutgoing.length}件)
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
 
           {affiliations.length > 0 && (
             <div>
               <div className="font-bold text-[11px] mb-1.5 opacity-80">
-                関係・所属 ({affiliations.length}件)
+                関係・所属 ({affiliationsQuery ? `${filteredAffiliations.length} / ${affiliations.length}` : affiliations.length}件)
               </div>
-              <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
-                {affiliations.slice(0, 25).map((e) => {
-                  const peerId = e.source_id === selectedNode.node_id ? e.target_id : e.source_id;
-                  const peer = getNodeById(peerId);
-                  return (
+              {affiliations.length > 10 && (
+                <div className="relative flex items-center mb-1.5">
+                  <Search className="w-3 h-3 absolute left-2 opacity-60 pointer-events-none" />
+                  <input
+                    id="detail-filter-affiliations"
+                    type="text"
+                    value={affiliationsFilter}
+                    onChange={(e) => {
+                      setAffiliationsFilter(e.target.value);
+                      setAffiliationsLimit(DEFAULT_LIST_LIMIT);
+                    }}
+                    placeholder="関係・所属を絞り込み..."
+                    aria-label="関係・所属を絞り込み"
+                    className="w-full pl-6 pr-6 py-1 rounded-lg border text-[11px] outline-none"
+                    style={{ backgroundColor: 'var(--bg-subtle)', borderColor: 'var(--border-color)', color: 'var(--text-primary)' }}
+                  />
+                  {affiliationsFilter && (
                     <button
-                      key={e.edge_id}
                       type="button"
-                      onClick={() => onFocusNode(peerId)}
-                      className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-500/15 flex items-center justify-between gap-2 cursor-pointer"
-                      style={{ backgroundColor: 'var(--bg-subtle)' }}
+                      onClick={() => setAffiliationsFilter('')}
+                      aria-label="関係・所属絞り込みクリア"
+                      className="absolute right-1.5 opacity-60 hover:opacity-100 cursor-pointer"
                     >
-                      <span className="truncate">{peer ? peer.label : peerId}</span>
-                      <span className="text-[10px] opacity-70 shrink-0">
-                        {peer ? getNodeTypeLabel(peer.node_type, peer.org_category) : ''}
-                      </span>
+                      <X className="w-3 h-3" />
                     </button>
-                  );
-                })}
-              </div>
+                  )}
+                </div>
+              )}
+              {filteredAffiliations.length === 0 ? (
+                <div className="text-[11px] opacity-60">一致する関係・所属がありません</div>
+              ) : (
+                <>
+                  <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
+                    {filteredAffiliations.slice(0, affiliationsLimit).map((e) => {
+                      const peerId = e.source_id === selectedNode.node_id ? e.target_id : e.source_id;
+                      const peer = getNodeById(peerId);
+                      return (
+                        <button
+                          key={e.edge_id}
+                          type="button"
+                          onClick={() => onFocusNode(peerId)}
+                          className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-500/15 flex items-center justify-between gap-2 cursor-pointer"
+                          style={{ backgroundColor: 'var(--bg-subtle)' }}
+                        >
+                          <span className="truncate">{peer ? peer.label : peerId}</span>
+                          <span className="text-[10px] opacity-70 shrink-0">
+                            {peer ? getNodeTypeLabel(peer.node_type, peer.org_category) : ''}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {filteredAffiliations.length > affiliationsLimit && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setAffiliationsLimit((n) => n + DEFAULT_LIST_LIMIT)}
+                        className="flex-1 px-2 py-1 rounded-lg border hover:bg-slate-500/15 cursor-pointer"
+                        style={{ borderColor: 'var(--border-color)' }}
+                      >
+                        さらに表示 (+{Math.min(DEFAULT_LIST_LIMIT, filteredAffiliations.length - affiliationsLimit)}件 / 残 {filteredAffiliations.length - affiliationsLimit}件)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAffiliationsLimit(filteredAffiliations.length)}
+                        className="px-2 py-1 rounded-lg border hover:bg-slate-500/15 cursor-pointer shrink-0"
+                        style={{ borderColor: 'var(--border-color)' }}
+                      >
+                        すべて ({filteredAffiliations.length}件)
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
