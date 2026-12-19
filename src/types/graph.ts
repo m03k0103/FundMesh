@@ -36,6 +36,9 @@ export interface GraphNodeRow {
   total_volume: number;
   lod_tier: number;
   org_category: string;
+  is_fund_management_org?: number;
+  is_diet_member_related_org?: number;
+  law_clause?: string;
   prefecture: string;
   occupation: string;
   diet_member_id: string;

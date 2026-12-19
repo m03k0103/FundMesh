@@ -206,6 +206,22 @@ export const DetailPopup: React.FC<DetailPopupProps> = ({
               .filter(Boolean)
               .join(' / ')}
           </div>
+          {(selectedNode.is_fund_management_org === 1 || selectedNode.is_diet_member_related_org === 1) && (
+            <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+              {selectedNode.is_fund_management_org === 1 && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  資金管理団体
+                </span>
+              )}
+              {selectedNode.is_diet_member_related_org === 1 && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                  {selectedNode.law_clause
+                    ? `国会議員関係政治団体（${selectedNode.law_clause}）`
+                    : '国会議員関係政治団体'}
+                </span>
+              )}
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <button

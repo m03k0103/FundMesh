@@ -937,13 +937,25 @@ def build_graph_for_year(
     rep_cols = _table_columns(conn, 'reports')
     avail_bd_cols = [c for c in BREAKDOWN_COLS if c in rep_cols]
     bd_select_sql = (', ' + ', '.join(f'r.{c}' for c in avail_bd_cols)) if avail_bd_cols else ''
+    org_cols = _table_columns(conn, 'organizations')
+    org_attr_sql = (
+        f", COALESCE(o.law_clause, '') AS law_clause" if 'law_clause' in org_cols else ", '' AS law_clause"
+    ) + (
+        f", COALESCE(o.is_fund_management_org, 0) AS is_fund_management_org"
+        if 'is_fund_management_org' in org_cols
+        else ", 0 AS is_fund_management_org"
+    ) + (
+        f", COALESCE(o.is_diet_member_related_org, 0) AS is_diet_member_related_org"
+        if 'is_diet_member_related_org' in org_cols
+        else ", 0 AS is_diet_member_related_org"
+    )
     reports = conn.execute(
         f'''SELECT r.report_uid, r.org_unique_entity_id, r.fiscal_year,
                   COALESCE(r.income_current_year, 0) AS inc_curr,
                   COALESCE(r.total_expense, 0) AS exp_tot,
                   COALESCE(NULLIF(r.org_source_pdf_name, ''), NULLIF(o.org_source_pdf_name, ''), r.source_pdf_name, o.source_pdf_name, '') AS src_pdf,
                   COALESCE(r.pdf_url, '') AS src_pdf_url,
-                  o.org_name, COALESCE(o.org_category, '') AS org_category,
+                  o.org_name, COALESCE(o.org_category, '') AS org_category{org_attr_sql},
                   COALESCE(pf.pref_name, '') AS pref_name{bd_select_sql}
            FROM reports r
            JOIN organizations o ON o.unique_entity_id = r.org_unique_entity_id
@@ -1052,6 +1064,9 @@ def build_graph_for_year(
                 'best_rep_vol': rep_vol,
                 'org_name': clean_name,
                 'org_category': cat,
+                'law_clause': str(r['law_clause'] or ''),
+                'is_fund_management_org': int(r['is_fund_management_org'] or 0),
+                'is_diet_member_related_org': int(r['is_diet_member_related_org'] or 0),
                 'pref_name': r['pref_name'],
                 'inc_curr': 0,
                 'exp_tot': 0,
@@ -1070,6 +1085,12 @@ def build_graph_for_year(
                     org_meta[org_uid]['src_pdf_url'] = r['src_pdf_url']
             if org_meta[org_uid]['org_category'] in ('', 'その他の政治団体') and cat and cat != 'その他の政治団体':
                 org_meta[org_uid]['org_category'] = cat
+            if not org_meta[org_uid]['law_clause'] and r['law_clause']:
+                org_meta[org_uid]['law_clause'] = str(r['law_clause'])
+            if int(r['is_fund_management_org'] or 0) == 1:
+                org_meta[org_uid]['is_fund_management_org'] = 1
+            if int(r['is_diet_member_related_org'] or 0) == 1:
+                org_meta[org_uid]['is_diet_member_related_org'] = 1
         org_meta[org_uid]['inc_curr'] += int(r['inc_curr'])
         org_meta[org_uid]['exp_tot'] += int(r['exp_tot'])
         for idx_bd, col_bd in enumerate(BREAKDOWN_COLS):
@@ -1167,6 +1188,9 @@ def build_graph_for_year(
                 'total_volume': 0,
                 'lod_tier': kwargs.get('lod_tier', 3),
                 'org_category': kwargs.get('org_category', ''),
+                'law_clause': kwargs.get('law_clause', ''),
+                'is_fund_management_org': int(kwargs.get('is_fund_management_org', 0) or 0),
+                'is_diet_member_related_org': int(kwargs.get('is_diet_member_related_org', 0) or 0),
                 'prefecture': kwargs.get('prefecture', ''),
                 'occupation': kwargs.get('occupation', ''),
                 'diet_member_id': kwargs.get('diet_member_id', ''),
@@ -1184,6 +1208,12 @@ def build_graph_for_year(
                 n['source_pdf_name'] = kwargs['source_pdf_name']
             if not n['org_category'] and kwargs.get('org_category'):
                 n['org_category'] = kwargs['org_category']
+            if not n['law_clause'] and kwargs.get('law_clause'):
+                n['law_clause'] = kwargs['law_clause']
+            if int(kwargs.get('is_fund_management_org', 0) or 0) == 1:
+                n['is_fund_management_org'] = 1
+            if int(kwargs.get('is_diet_member_related_org', 0) or 0) == 1:
+                n['is_diet_member_related_org'] = 1
             if not n['source_pdf_url']:
                 safe_url = _safe_http_url(kwargs.get('source_pdf_url', ''))
                 if safe_url:
@@ -1296,6 +1326,9 @@ def build_graph_for_year(
             color=get_party_color(primary_party or '無所属'),
             lod_tier=org_lod,
             org_category=om['org_category'],
+            law_clause=om.get('law_clause', ''),
+            is_fund_management_org=om.get('is_fund_management_org', 0),
+            is_diet_member_related_org=om.get('is_diet_member_related_org', 0),
             prefecture=om['pref_name'],
             source_pdf_name=om['src_pdf'],
             source_pdf_url=om['src_pdf_url'],
@@ -1764,6 +1797,9 @@ def build_compact_d1_records(
             'total_volume': vol,
             'lod_tier': int(n.get('lod_tier') or 3),
             'org_category': str(n.get('org_category') or ''),
+            'law_clause': str(n.get('law_clause') or ''),
+            'is_fund_management_org': int(n.get('is_fund_management_org') or 0),
+            'is_diet_member_related_org': int(n.get('is_diet_member_related_org') or 0),
             'prefecture': str(n.get('prefecture') or ''),
             'occupation': str(n.get('occupation') or ''),
             'diet_member_id': str(n.get('diet_member_id') or ''),
@@ -1794,11 +1830,12 @@ def _bundle_upsert_sql(b: Dict[str, Any]) -> str:
 def _search_upsert_sql(r: Dict[str, Any]) -> str:
     return (
         "INSERT OR REPLACE INTO entity_search (fiscal_year, neg_volume, node_id, node_type, label, party_name, color, x, y, size, "
-        "total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid, leaf_bundle_json) VALUES ("
+        "total_in, total_out, total_volume, lod_tier, org_category, is_fund_management_org, is_diet_member_related_org, law_clause, prefecture, occupation, diet_member_id, house, source_pdf_name, source_pdf_url, report_uid, leaf_bundle_json) VALUES ("
         f"{_sql_str(r['fiscal_year'])}, {int(r['neg_volume'])}, {_sql_str(r['node_id'])}, {_sql_str(r['node_type'])}, {_sql_str(r['label'])}, "
         f"{_sql_str(r['party_name'])}, {_sql_str(r['color'])}, {r['x']}, {r['y']}, {r['size']}, "
         f"{int(r['total_in'])}, {int(r['total_out'])}, {int(r['total_volume'])}, {int(r['lod_tier'])}, "
-        f"{_sql_str(r['org_category'])}, {_sql_str(r['prefecture'])}, {_sql_str(r['occupation'])}, "
+        f"{_sql_str(r['org_category'])}, {int(r.get('is_fund_management_org') or 0)}, {int(r.get('is_diet_member_related_org') or 0)}, {_sql_str(r.get('law_clause') or '')}, "
+        f"{_sql_str(r['prefecture'])}, {_sql_str(r['occupation'])}, "
         f"{_sql_str(r['diet_member_id'])}, {_sql_str(r['house'])}, {_sql_str(r['source_pdf_name'])}, {_sql_str(r['source_pdf_url'])}, "
         f"{int(r.get('report_uid') or 0)}, {_sql_str(r.get('leaf_bundle_json') or '')});"
     )
@@ -1978,6 +2015,9 @@ STATIC_NODE_COLS = [
     'total_volume',
     'lod_tier',
     'org_category',
+    'is_fund_management_org',
+    'is_diet_member_related_org',
+    'law_clause',
     'prefecture',
     'occupation',
     'diet_member_id',
@@ -2016,6 +2056,9 @@ STATIC_SEARCH_COLS = [
     'total_volume',
     'lod_tier',
     'org_category',
+    'is_fund_management_org',
+    'is_diet_member_related_org',
+    'law_clause',
     'prefecture',
 ]
 

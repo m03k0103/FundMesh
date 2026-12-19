@@ -20,6 +20,9 @@ const STATIC_NODE_COLS = [
   'total_volume',
   'lod_tier',
   'org_category',
+  'is_fund_management_org',
+  'is_diet_member_related_org',
+  'law_clause',
   'prefecture',
   'occupation',
   'diet_member_id',
@@ -229,7 +232,7 @@ export default {
         args.push(limit);
         const sql =
           'SELECT fiscal_year, node_id, node_type, label, party_name, color, x, y, size, ' +
-          'total_in, total_out, total_volume, lod_tier, org_category, prefecture, occupation, ' +
+          'total_in, total_out, total_volume, lod_tier, org_category, is_fund_management_org, is_diet_member_related_org, law_clause, prefecture, occupation, ' +
           'diet_member_id, house, source_pdf_name, source_pdf_url, report_uid ' +
           `FROM entity_search WHERE ${clauses.join(' AND ')} ` +
           'ORDER BY neg_volume ASC, node_id ASC LIMIT ?';
