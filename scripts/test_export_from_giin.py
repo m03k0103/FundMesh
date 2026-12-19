@@ -700,6 +700,62 @@ class ExportFromGiinTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_unaffiliated_org_donating_to_party_or_branch_anchors_near_party(self):
+        conn = _create_mock_giin_db()
+        try:
+            u_jimin_branch = 'D000000004300'
+            u_dentist = 'D000000016745'
+            u_pure_unaffil = 'D000000016799'
+            conn.executemany(
+                'INSERT INTO entities VALUES (?, ?, ?, ?, ?)',
+                [
+                    (u_jimin_branch, 'political_org', '自由民主党テスト選挙区支部', '東京都', ''),
+                    (u_dentist, 'political_org', '日本歯科医師連盟', '東京都', ''),
+                    (u_pure_unaffil, 'political_org', '完全無所属テスト団体', '東京都', ''),
+                ],
+            )
+            conn.executemany(
+                'INSERT INTO organizations VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    (u_jimin_branch, '自由民主党テスト選挙区支部', '政党の支部', '13', 'br.pdf', 'br.pdf'),
+                    (u_dentist, '日本歯科医師連盟', 'その他の政治団体', '00', 'dent.pdf', 'dent.pdf'),
+                    (u_pure_unaffil, '完全無所属テスト団体', 'その他の政治団体', '13', 'pure.pdf', 'pure.pdf'),
+                ],
+            )
+            conn.execute(
+                'INSERT INTO org_party_links VALUES (?, ?, ?)',
+                (u_jimin_branch, UID_PARTY_JIMIN, 0),
+            )
+            conn.executemany(
+                '''INSERT INTO reports(
+                    report_uid, org_unique_entity_id, fiscal_year, fiscal_year_label,
+                    income_current_year, total_expense, pdf_url, source_pdf_name, org_source_pdf_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                [
+                    (205, u_jimin_branch, 'R7', '令和7年', 1_000_000, 500_000, '', 'br.pdf', 'br.pdf'),
+                    (206, u_dentist, 'R7', '令和7年', 2_000_000, 1_000_000, '', 'dent.pdf', 'dent.pdf'),
+                    (207, u_pure_unaffil, 'R7', '令和7年', 1_500_000, 500_000, '', 'pure.pdf', 'pure.pdf'),
+                ],
+            )
+            # 日本歯科医師連盟 donates to 自民 party branch via income_lines (no org_party_links / no org_politician_links)
+            conn.execute(
+                'INSERT INTO income_lines VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                ('205-07-1', 205, u_dentist, '政治団体', '日本歯科医師連盟', '東京都', '', '', 1_000_000, 0, 'br.pdf', 'br.pdf'),
+            )
+            conn.commit()
+            _m, nodes, _e = export_from_giin.build_graph_for_year(conn, 'R7', anonymize_individuals=True)
+            nmap = {n['node_id']: n for n in nodes}
+
+            # Neutral party_name & color are preserved
+            self.assertEqual(nmap[u_dentist]['party_name'], '')
+            self.assertEqual(nmap[u_dentist]['color'], '#64748B')
+            # Positioned near 自民 hub instead of the unaffiliated cluster
+            jimin_y = nmap[UID_PARTY_JIMIN]['y']
+            pure_y = nmap[u_pure_unaffil]['y']
+            self.assertLess(abs(nmap[u_dentist]['y'] - jimin_y), abs(nmap[u_dentist]['y'] - pure_y))
+        finally:
+            conn.close()
+
     def test_tier3_left_right_scale_distance_by_abs_amount_and_disperse(self):
         conn = _create_mock_giin_db()
         try:
